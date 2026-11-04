@@ -4,8 +4,6 @@
 [![Streamlit](https://img.shields.io/badge/built%20with-Streamlit-FF4B4B?logo=streamlit&logoColor=white)](https://streamlit.io/)
 [![FastF1](https://img.shields.io/badge/telemetry-FastF1-e10600)](https://docs.fastf1.dev/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
-[![Last commit](https://img.shields.io/github/last-commit/Roh-spec/f1-dashboard)](https://github.com/Roh-spec/f1-dashboard/commits/main)
-[![Stars](https://img.shields.io/github/stars/Roh-spec/f1-dashboard?style=social)](https://github.com/Roh-spec/f1-dashboard)
 
 A broadcast-grade Formula 1 telemetry and race analysis workstation built with **Python**, **Streamlit**, and **FastF1**. Designed around an authentic pit-wall and FIA timing-tower visual language, the dashboard delivers high-fidelity circuit intelligence, lap-by-lap pace traces, corner-by-corner braking telemetry, tyre degradation modeling, incident window timelines, and dynamic official team styling.
 
