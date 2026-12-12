@@ -1,3 +1,5 @@
+from datetime import date
+import re
 import streamlit as st
 import pandas as pd
 
@@ -1330,6 +1332,31 @@ Debut: <span style="color: #c9d1d9;">{debut}</span> &bull; 1st Win: <span style=
 </div>"""
 
 
+def _infer_compare_season(drv: dict) -> int:
+    name = drv.get("name", "")
+    current_year = date.today().year
+    if name in {"Sergio Pérez", "Valtteri Bottas"}:
+        return min(current_year, 2026)
+    if name in {"Kevin Magnussen", "Daniel Ricciardo", "Zhou Guanyu"}:
+        return 2024
+    if name in ACTIVE_PADDOCK_DRIVERS:
+        return max(2024, current_year - 1)
+
+    year_source = f"{drv.get('years', '')} {drv.get('era', '')}"
+    if "present" in year_source.lower():
+        return max(2024, current_year - 1)
+    years = [int(y) for y in re.findall(r"\b(?:19|20)\d{2}\b", year_source)]
+    if years:
+        return max(1950, min(current_year, max(years)))
+    return current_year - 1
+
+
+def _trigger_driver_compare(drv: dict) -> None:
+    st.session_state.compare_driver_prefill = drv["name"]
+    st.session_state.compare_season_prefill = _infer_compare_season(drv)
+    st.switch_page("pages/3_Driver_Compare.py")
+
+
 def _get_all_drivers_list() -> list[dict]:
     all_drvs = []
     for layer in CHAMPIONS_DATA:
@@ -1448,8 +1475,7 @@ def render_page() -> None:
                         rank_idx = row_start + c_idx + 1
                         st.html(_render_driver_card(drv, is_champion=drv.get("is_champion", True), rank_num=rank_idx))
                         if st.button("VS COMPARE", key=f"btn_sort_comp_{drv['name']}_{row_start + c_idx}", use_container_width=True):
-                            st.session_state.compare_driver_prefill = drv["name"]
-                            st.switch_page("pages/3_Driver_Compare.py")
+                            _trigger_driver_compare(drv)
                         st.markdown("<div style='margin-bottom: 12px;'></div>", unsafe_allow_html=True)
 
         return
@@ -1503,8 +1529,7 @@ def render_page() -> None:
                     with cols[c_idx]:
                         st.html(_render_driver_card(drv, is_champion=True))
                         if st.button("VS COMPARE", key=f"btn_champ_comp_{drv['name']}_{layer['tier']}_{row_start + c_idx}", use_container_width=True):
-                            st.session_state.compare_driver_prefill = drv["name"]
-                            st.switch_page("pages/3_Driver_Compare.py")
+                            _trigger_driver_compare(drv)
                         st.markdown("<div style='margin-bottom: 12px;'></div>", unsafe_allow_html=True)
 
     # -------------------------------------------------------------------------
@@ -1573,9 +1598,9 @@ def render_page() -> None:
                     "drivers": [
                         ("Valtteri Bottas", "1,797.0 pts"),
                         ("Sergio Pérez", "1,638.0 pts"),
-                        ("Charles Leclerc", "1,430.0 pts"),
+                        ("Charles Leclerc", "1,480.0 pts"),
                         ("Daniel Ricciardo", "1,329.0 pts"),
-                        ("Carlos Sainz", "1,226.5 pts"),
+                        ("Carlos Sainz", "1,280.0 pts"),
                     ],
                 },
                 {
@@ -1586,7 +1611,7 @@ def render_page() -> None:
                         ("Valtteri Bottas", "67 podiums"),
                         ("David Coulthard", "62 podiums"),
                         ("Carlos Reutemann", "45 podiums"),
-                        ("Charles Leclerc", "43 podiums"),
+                        ("Charles Leclerc", "45 podiums"),
                     ],
                 },
             ]
@@ -1614,8 +1639,7 @@ def render_page() -> None:
                     with cols[c_idx]:
                         st.html(_render_driver_card(drv, is_champion=False))
                         if st.button("VS COMPARE", key=f"btn_nc_comp_{drv['name']}_{row_start + c_idx}", use_container_width=True):
-                            st.session_state.compare_driver_prefill = drv["name"]
-                            st.switch_page("pages/3_Driver_Compare.py")
+                            _trigger_driver_compare(drv)
                         st.markdown("<div style='margin-bottom: 12px;'></div>", unsafe_allow_html=True)
 
 

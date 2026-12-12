@@ -5,13 +5,11 @@ from matplotlib.patches import Patch
 from matplotlib.lines import Line2D
 from fastf1.exceptions import DataNotLoadedError
 
-from ui import inject_retro_css, render_standings_bar_card
+from ui import render_standings_bar_card
 from fps import render_fp_sessions
 from qualifying import render_qualifying_session
 from races import render_race_session
 import sessions
-
-inject_retro_css()
 
 get_event_sessions = sessions.get_event_sessions
 get_driver_standings = sessions.get_driver_standings
@@ -23,6 +21,18 @@ get_openf1_weather = getattr(sessions, "get_openf1_weather", None)
 get_openf1_race_control = getattr(sessions, "get_openf1_race_control", None)
 from track_analysis import CIRCUIT_ALIASES, render_circuit_map, render_circuit_records, render_track_analysis
 from charts import plot_driver_telemetry_comparison
+
+
+def _safe_round_num(event) -> int | None:
+    if event is None or "RoundNumber" not in event:
+        return None
+    val = event.get("RoundNumber")
+    if pd.isna(val):
+        return None
+    try:
+        return int(float(val))
+    except (TypeError, ValueError):
+        return None
 
 
 def _format_summary_card(label: str, value: str, note: str) -> str:
@@ -63,11 +73,13 @@ def render_event_snapshot(event, event_sessions) -> None:
         ribbon_html = f"<div class='section-ribbon'>{''.join(breakdown_spans)}</div>"
         st.markdown(ribbon_html, unsafe_allow_html=True)
 
-        season_val = str(event["EventDate"].year)
+        ev_date = event.get("EventDate")
+        has_date = ev_date is not None and pd.notna(ev_date)
+        season_val = str(ev_date.year) if has_date else str(st.session_state.get("selected_year", ""))
         round_val = f"Round {event.get('RoundNumber', '')}"
         circuit_val = str(event.get("EventName", ""))
         loc_val = f"{event.get('Location', '')}, {event.get('Country', '')}"
-        date_val = str(event["EventDate"].date())
+        date_val = str(ev_date.date()) if has_date else "TBD"
         format_name = str(event.get("EventFormat", "race")).title()
         format_note = f"{format_name} Weekend"
         sessions_val = f"{session_count} Sessions"
@@ -139,8 +151,10 @@ def render_track_condition_overlay(year, race_name, *args, **kwargs) -> None:
         st.markdown("<p class='section-kicker'>Track Condition Overlay</p>", unsafe_allow_html=True)
         st.markdown("<h2>Weather, Pace & Incident Windows</h2>", unsafe_allow_html=True)
 
+        overlay_session_name = "Race"
         session, results, laps = load_session_data(year, race_name, "Race")
         if session is None or laps is None or laps.empty:
+            overlay_session_name = "Sprint"
             session, results, laps = load_session_data(year, race_name, "Sprint")
 
         if session is None or laps is None or laps.empty:
@@ -156,7 +170,7 @@ def render_track_condition_overlay(year, race_name, *args, **kwargs) -> None:
 
         if weather is None or (hasattr(weather, "empty") and weather.empty):
             try:
-                weather = get_openf1_weather(int(year), race_name, "Race")
+                weather = get_openf1_weather(int(year), race_name, overlay_session_name)
             except Exception:
                 weather = None
 
@@ -179,34 +193,15 @@ def render_track_condition_overlay(year, race_name, *args, **kwargs) -> None:
 
         incident_df = pd.DataFrame(columns=["Lap", "Category", "Message"])
         try:
-            msgs = session.race_control_messages
-            if msgs is not None and not msgs.empty and "Message" in msgs:
-                msg_map = [
-                    ("RED FLAG", "Red Flag"),
-                    ("VIRTUAL SAFETY CAR", "VSC"),
-                    ("SAFETY CAR", "Safety Car"),
-                    ("PENALTY", "Penalty"),
-                    ("INVESTIGATION", "Investigation"),
-                ]
-                frames = []
-                for keyword, label in msg_map:
-                    subset = msgs[msgs["Message"].str.contains(keyword, case=False, na=False)].copy()
-                    if subset.empty:
-                        continue
-                    subset["Category"] = label
-                    frames.append(subset)
-
-                if frames:
-                    incident_df = pd.concat(frames, ignore_index=True)
-                    if "Lap" not in incident_df:
-                        incident_df["Lap"] = pd.NA
-                    incident_df = incident_df[["Lap", "Category", "Message"]].copy()
+            extract_rc = getattr(sessions, "extract_race_control_incidents", None)
+            if extract_rc is not None:
+                incident_df = extract_rc(session.race_control_messages)
         except Exception:
             pass
 
         if incident_df.empty:
             try:
-                openf1_rc = get_openf1_race_control(int(year), race_name, "Race")
+                openf1_rc = get_openf1_race_control(int(year), race_name, overlay_session_name)
                 if openf1_rc is not None and not openf1_rc.empty:
                     incident_df = openf1_rc
             except Exception:
@@ -347,23 +342,28 @@ def render_standings(year, round_num) -> None:
         with st.container(border=True):
             st.markdown("<h3>World Driver Championship</h3>", unsafe_allow_html=True)
             wdc = get_driver_standings(year, round_num)
-            if not wdc.empty:
+            if not wdc.empty and ("familyName" in wdc or "givenName" in wdc):
                 wdc_display = wdc.copy()
-                wdc_display['DRIVER'] = wdc_display['givenName'] + " " + wdc_display['familyName']
-                if 'constructorNames' in wdc_display:
-                    wdc_display['TEAM'] = wdc_display['constructorNames'].apply(
-                        lambda x: x[0] if isinstance(x, list) and len(x) > 0 else (str(x) if pd.notna(x) else "")
+                given = wdc_display["givenName"].fillna("").astype(str) if "givenName" in wdc_display else ""
+                family = wdc_display["familyName"].fillna("").astype(str) if "familyName" in wdc_display else ""
+                wdc_display["DRIVER"] = (given + " " + family).str.strip()
+                if "constructorNames" in wdc_display:
+                    wdc_display["TEAM"] = wdc_display["constructorNames"].apply(
+                        lambda x: x[0] if isinstance(x, (list, tuple)) and len(x) > 0 else (str(x) if pd.notna(x) else "")
                     )
-                elif 'constructorName' in wdc_display:
-                    wdc_display['TEAM'] = wdc_display['constructorName']
+                elif "constructorName" in wdc_display:
+                    wdc_display["TEAM"] = wdc_display["constructorName"]
                 else:
-                    wdc_display['TEAM'] = ""
-                wdc_display = wdc_display[['position', 'DRIVER', 'TEAM', 'points', 'wins']]
-                wdc_display.rename(columns={'position': 'POS', 'points': 'PTS', 'wins': 'WINS'}, inplace=True)
-                
+                    wdc_display["TEAM"] = ""
+                for missing_col in ("position", "points", "wins"):
+                    if missing_col not in wdc_display:
+                        wdc_display[missing_col] = "-"
+                wdc_display = wdc_display[["position", "DRIVER", "TEAM", "points", "wins"]].copy()
+                wdc_display.rename(columns={"position": "POS", "points": "PTS", "wins": "WINS"}, inplace=True)
+
                 # Format POS without decimal (.0 removal)
-                wdc_display['POS'] = wdc_display['POS'].apply(
-                    lambda x: str(int(float(x))) if pd.notna(x) and str(x).replace('.0', '').isdigit() else str(x)
+                wdc_display["POS"] = wdc_display["POS"].apply(
+                    lambda x: str(int(float(x))) if pd.notna(x) and str(x).replace(".0", "").isdigit() else str(x)
                 )
 
                 top_max_points = None
@@ -398,15 +398,22 @@ def render_standings(year, round_num) -> None:
         with st.container(border=True):
             st.markdown("<h3>World Constructor Championship</h3>", unsafe_allow_html=True)
             wcc = get_constructor_standings(year, round_num)
-            if not wcc.empty:
-                wcc_display = wcc[['position', 'constructorName', 'points', 'wins']].copy() if 'constructorName' in wcc else wcc[['position', 'constructorNames', 'points', 'wins']].copy()
-                if 'constructorNames' in wcc_display:
-                    wcc_display['TEAM'] = wcc_display['constructorNames'].apply(lambda x: x[0] if isinstance(x, list) and len(x) > 0 else x)
+            if not wcc.empty and ("constructorName" in wcc or "constructorNames" in wcc):
+                wcc_col = "constructorName" if "constructorName" in wcc else "constructorNames"
+                wcc_cols = [c for c in ["position", wcc_col, "points", "wins"] if c in wcc]
+                wcc_display = wcc[wcc_cols].copy()
+                if "constructorNames" in wcc_display:
+                    wcc_display["TEAM"] = wcc_display["constructorNames"].apply(
+                        lambda x: x[0] if isinstance(x, (list, tuple)) and len(x) > 0 else (str(x) if pd.notna(x) else "")
+                    )
                 else:
-                    wcc_display['TEAM'] = wcc_display['constructorName']
+                    wcc_display["TEAM"] = wcc_display["constructorName"]
 
-                wcc_display = wcc_display[['position', 'TEAM', 'points', 'wins']]
-                wcc_display.rename(columns={'position': 'POS', 'points': 'PTS', 'wins': 'WINS'}, inplace=True)
+                for missing_col in ("position", "points", "wins"):
+                    if missing_col not in wcc_display:
+                        wcc_display[missing_col] = "-"
+                wcc_display = wcc_display[["position", "TEAM", "points", "wins"]].copy()
+                wcc_display.rename(columns={"position": "POS", "points": "PTS", "wins": "WINS"}, inplace=True)
                 
                 # Format POS without decimal (.0 removal)
                 wcc_display['POS'] = wcc_display['POS'].apply(
@@ -429,12 +436,17 @@ def render_end_race_bar(event, selected_year) -> None:
     next_event = None
     try:
         schedule = get_schedule(int(selected_year))
-        if schedule is not None and not schedule.empty and "RoundNumber" in schedule:
-            next_events = schedule[schedule["RoundNumber"] > int(event["RoundNumber"])].sort_values("RoundNumber")
+        current_round = _safe_round_num(event)
+        if schedule is not None and not schedule.empty and "RoundNumber" in schedule and current_round is not None:
+            season_races = schedule[schedule["EventFormat"] != "testing"] if "EventFormat" in schedule else schedule
+            next_events = season_races[season_races["RoundNumber"] > current_round].sort_values("RoundNumber")
             if not next_events.empty:
                 next_event = next_events.iloc[0]
     except Exception:
         next_event = None
+
+    ev_date = event.get("EventDate")
+    ev_year = ev_date.year if (ev_date is not None and pd.notna(ev_date)) else selected_year
 
     with st.container(border=True, key="dialog_end_race_nav"):
         left_col, mid_col, right_col = st.columns([1.2, 4.6, 1.2], vertical_alignment="center")
@@ -447,7 +459,7 @@ def render_end_race_bar(event, selected_year) -> None:
                     f"<span style='color: #262c36; margin: 0 12px; font-family: \"JetBrains Mono\", monospace;'>//</span>"
                     f"<span style='color: #f5a623; font-family: \"JetBrains Mono\", monospace;'>ROUND {event['RoundNumber']}</span>"
                     f"<span style='color: #262c36; margin: 0 12px; font-family: \"JetBrains Mono\", monospace;'>//</span>"
-                    f"<span style='color: #e10600; font-family: \"JetBrains Mono\", monospace;'>{event['EventDate'].year}</span>"
+                    f"<span style='color: #e10600; font-family: \"JetBrains Mono\", monospace;'>{ev_year}</span>"
                     "</div>"
                 ),
                 unsafe_allow_html=True,
@@ -477,12 +489,16 @@ def render_qualifying_vs_race_pace_overlay(year, race_name, *args, **kwargs) -> 
         st.markdown("<p class='section-kicker'>Pace Analysis</p>", unsafe_allow_html=True)
         st.markdown("<h2>Qualifying vs Race Pace (Top 3 Qualifiers)</h2>", unsafe_allow_html=True)
 
+        q_label = "Qualifying"
         q_session, _, _ = load_session_data(year, race_name, "Qualifying")
         if q_session is None:
+            q_label = "Sprint Qualifying"
             q_session, _, _ = load_session_data(year, race_name, "Sprint Qualifying")
 
+        r_label = "Race"
         r_session, _, _ = load_session_data(year, race_name, "Race")
         if r_session is None:
+            r_label = "Sprint"
             r_session, _, _ = load_session_data(year, race_name, "Sprint")
 
         q_results = None
@@ -516,7 +532,7 @@ def render_qualifying_vs_race_pace_overlay(year, race_name, *args, **kwargs) -> 
 
         _, col, _ = st.columns([1, 6, 1])
         with col:
-            plot_driver_telemetry_comparison(selected_drv, q_session, r_session, "Qualifying", "Race", compact=True)
+            plot_driver_telemetry_comparison(selected_drv, q_session, r_session, q_label, r_label, compact=True)
 
 
 def _split_event_sessions(event):
@@ -536,15 +552,15 @@ def render_page_header_navigation(event, selected_year: int) -> None:
     try:
         schedule = get_schedule(int(selected_year))
         season_races = schedule[schedule["EventFormat"] != "testing"].sort_values("RoundNumber")
-        current_round = int(event["RoundNumber"])
+        current_round = _safe_round_num(event)
+        if current_round is not None:
+            earlier = season_races[season_races["RoundNumber"] < current_round]
+            later = season_races[season_races["RoundNumber"] > current_round]
 
-        earlier = season_races[season_races["RoundNumber"] < current_round]
-        later = season_races[season_races["RoundNumber"] > current_round]
-
-        if not earlier.empty:
-            prev_event = earlier.iloc[-1]
-        if not later.empty:
-            next_event = later.iloc[0]
+            if not earlier.empty:
+                prev_event = earlier.iloc[-1]
+            if not later.empty:
+                next_event = later.iloc[0]
     except Exception:
         prev_event = None
         next_event = None
@@ -563,6 +579,8 @@ def render_page_header_navigation(event, selected_year: int) -> None:
                 st.session_state.selected_year = int(selected_year)
                 st.rerun()
 
+        hdr_ev_date = event.get("EventDate")
+        hdr_ev_year = hdr_ev_date.year if (hdr_ev_date is not None and pd.notna(hdr_ev_date)) else selected_year
         with mid_col:
             st.markdown(
                 (
@@ -571,7 +589,7 @@ def render_page_header_navigation(event, selected_year: int) -> None:
                     f"<span style='color: #262c36; margin: 0 12px; font-family: \"JetBrains Mono\", monospace;'>//</span>"
                     f"<span style='color: #f5a623; font-family: \"JetBrains Mono\", monospace;'>ROUND {event['RoundNumber']}</span>"
                     f"<span style='color: #262c36; margin: 0 12px; font-family: \"JetBrains Mono\", monospace;'>//</span>"
-                    f"<span style='color: #e10600; font-family: \"JetBrains Mono\", monospace;'>{event['EventDate'].year}</span>"
+                    f"<span style='color: #e10600; font-family: \"JetBrains Mono\", monospace;'>{hdr_ev_year}</span>"
                     "</div>"
                 ),
                 unsafe_allow_html=True,
@@ -632,7 +650,7 @@ def render_session_tabs(selected_year, selected_race, event, event_sessions) -> 
 
     item = key_map[active_tab]
     if item == "practice":
-        round_num = int(event["RoundNumber"]) if event is not None and "RoundNumber" in event else None
+        round_num = _safe_round_num(event)
         if practice_sessions:
             render_fp_sessions(selected_year, selected_race, practice_sessions, round_num=round_num)
         else:
@@ -658,15 +676,17 @@ def render_telemetry_section(selected_year, selected_race, event) -> None:
         render_qualifying_vs_race_pace_overlay(selected_year, selected_race)
 
 
-if "selected_event" not in st.session_state:
+if st.session_state.get("selected_event") is None:
     st.warning("No archive selected. Please select a race from the Race Select page.")
     if st.button("Go to Race Select"):
         st.switch_page("pages/1_Race_Select.py")
 else:
     event = st.session_state.selected_event
-    selected_year = st.session_state.selected_year
-    selected_race = st.session_state.selected_race
-    round_num = int(event["RoundNumber"]) if event is not None and "RoundNumber" in event else None
+    selected_year = st.session_state.get("selected_year") or (
+        event["EventDate"].year if event.get("EventDate") is not None and pd.notna(event.get("EventDate")) else 2025
+    )
+    selected_race = st.session_state.get("selected_race") or str(event.get("EventName", ""))
+    round_num = _safe_round_num(event)
 
     event_sessions = get_event_sessions(event)
 
@@ -689,7 +709,8 @@ else:
     render_telemetry_section(selected_year, selected_race, event)
 
     # 7. Championship Standings (WDC & WCC)
-    render_standings(selected_year, event["RoundNumber"])
+    if round_num is not None:
+        render_standings(selected_year, round_num)
 
     # 8. Bottom Navigation Footer (Next Race)
     render_end_race_bar(event, selected_year)

@@ -1,3 +1,4 @@
+import pandas as pd
 import streamlit as st
 
 from charts import (
@@ -145,47 +146,53 @@ def render_qualifying_incidents(session, results):
     blocks = []
 
     if results is not None and not results.empty and "Position" in results:
-        q1_elim = results[(results["Position"] > 15) & (results["Position"] <= 22)]
-        q2_elim = results[(results["Position"] > 10) & (results["Position"] <= 15)]
-        
+        pos = pd.to_numeric(results["Position"], errors="coerce")
+        q1_cutoff = 16 if len(results) >= 21 else 15
+        q1_elim = results[pos > q1_cutoff]
+        q2_elim = results[(pos > 10) & (pos <= q1_cutoff)]
+
+        def _elim_drivers(df):
+            if "Abbreviation" in df:
+                return df["Abbreviation"].dropna().astype(str).tolist()
+            return [best_driver_name(row) for _, row in df.iterrows()]
+
         if not q2_elim.empty:
-            drivers = ", ".join(q2_elim["Abbreviation"].dropna().tolist())
+            drivers = ", ".join(_elim_drivers(q2_elim))
             blocks.append((st.warning, "!", f"**Q2 Eliminated:**\n- {drivers}"))
 
         if not q1_elim.empty:
-            drivers = ", ".join(q1_elim["Abbreviation"].dropna().tolist())
+            drivers = ", ".join(_elim_drivers(q1_elim))
             blocks.append((st.error, "X", f"**Q1 Eliminated:**\n- {drivers}"))
 
     try:
         msgs = session.race_control_messages
-        if msgs is not None and not msgs.empty:
-            import pandas as pd
+        if msgs is not None and not msgs.empty and "Message" in msgs:
+            msg_series = msgs["Message"].astype(str)
             def format_time(t):
                 if pd.isna(t): return "Unknown"
                 s = str(t).split('.')[0]
                 return s.replace("0 days ", "") if "days" in s else s
 
-            pens = msgs[msgs['Message'].str.contains('PENALTY', case=False, na=False)]
+            pens = msgs[msg_series.str.contains('PENALTY', case=False, na=False)]
             if not pens.empty:
                 pen_text = "**Penalties:**\n"
                 for _, row in pens.iterrows():
                     pen_text += f"- {row['Message']} ({format_time(row.get('Time'))})\n"
                 blocks.append((st.warning, "!", pen_text))
                 
-            invs = msgs[msgs['Message'].str.contains('INVESTIGATION', case=False, na=False)]
+            invs = msgs[msg_series.str.contains('INVESTIGATION', case=False, na=False)]
             if not invs.empty:
                 inv_text = "**Investigations:**\n"
                 for _, row in invs.iterrows():
                     inv_text += f"- {row['Message']} ({format_time(row.get('Time'))})\n"
                 blocks.append((st.info, "i", inv_text))
                 
-            reds = msgs[msgs['Message'].str.contains('RED FLAG', case=False, na=False)]
+            reds = msgs[msg_series.str.contains(r'\bRED\s+FLAG\b', case=False, na=False, regex=True)]
             if not reds.empty:
                 red_text = "**Red Flags:**\n"
                 for _, row in reds.iterrows():
                     red_text += f"- {row['Message']} ({format_time(row.get('Time'))})\n"
                 blocks.append((st.error, "!", red_text))
-
     except Exception:
         pass
 

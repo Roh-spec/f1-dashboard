@@ -11,10 +11,11 @@ import streamlit as st
 import pandas as pd
 import numpy as np
 from matplotlib.patches import Patch
+from sessions import format_timing_value
 from ui import get_team_color
 
 # Setup fastf1 plotting styles
-fastf1.plotting.setup_mpl(mpl_timedelta_support=False, misc_mpl_mods=False, color_scheme='fastf1')
+fastf1.plotting.setup_mpl(mpl_timedelta_support=False, color_scheme='fastf1')
 
 
 def _set_retro_style(fig, ax_list):
@@ -27,7 +28,13 @@ def _set_retro_style(fig, ax_list):
         ax.grid(color='#262c36', alpha=0.55, linewidth=0.7)
 
 
-def _safe_laps(session):
+def _safe_laps(session, laps_override=None):
+    if laps_override is not None:
+        laps = laps_override
+        if not laps.empty and "LapTime" in laps:
+            laps = laps.copy()
+            laps["LapTime"] = pd.to_timedelta(laps["LapTime"], errors="coerce")
+        return laps
     if session is None:
         return None
     try:
@@ -49,6 +56,40 @@ def _safe_results(session):
         return None
 
 
+def _resolve_driver_color(session, drv, laps=None, default="#e10600"):
+    """Resolve team color for a driver using the session's team mapping first."""
+    drv_str = str(drv or "").strip()
+    results = _safe_results(session)
+    if results is not None and not results.empty:
+        match = pd.DataFrame()
+        if "Abbreviation" in results:
+            match = results[results["Abbreviation"].astype(str) == drv_str]
+        if match.empty and "BroadcastName" in results:
+            match = results[results["BroadcastName"].astype(str) == drv_str]
+        if not match.empty and "TeamName" in match:
+            team_name = str(match.iloc[0]["TeamName"] or "").strip()
+            if team_name and team_name.lower() != "nan":
+                return get_team_color(team_name, default=default)
+
+    if laps is not None and not getattr(laps, "empty", True) and "Driver" in laps and "Team" in laps:
+        drv_rows = laps[laps["Driver"].astype(str) == drv_str]
+        if not drv_rows.empty:
+            team_vals = drv_rows["Team"].dropna().astype(str).str.strip()
+            team_vals = team_vals[team_vals != ""]
+            if not team_vals.empty:
+                return get_team_color(team_vals.iloc[0], default=default)
+
+    if session is not None:
+        try:
+            col = fastf1.plotting.get_driver_color(drv_str, session=session)
+            if col:
+                return col
+        except Exception:
+            pass
+
+    return get_team_color(drv_str, default=default)
+
+
 def _ensure_telemetry_loaded(session):
     if session is None:
         return False
@@ -63,7 +104,14 @@ def _ensure_telemetry_loaded(session):
 def _pick_driver_laps(laps, drv):
     if laps is None:
         return pd.DataFrame()
-    if hasattr(laps, "pick_driver"):
+    if hasattr(laps, "pick_drivers"):
+        try:
+            res = laps.pick_drivers(drv)
+            if res is not None and not res.empty:
+                return res
+        except Exception:
+            pass
+    elif hasattr(laps, "pick_driver"):
         try:
             res = laps.pick_driver(drv)
             if res is not None and not res.empty:
@@ -135,8 +183,8 @@ def plot_top_2_telemetry(session, compact=False):
     driver_1, driver_2 = top_2_drivers[0], top_2_drivers[1]
 
     try:
-        color_d1 = get_team_color(driver_1, default="#ff8000")
-        color_d2 = get_team_color(driver_2, default="#1e41ff")
+        color_d1 = _resolve_driver_color(session, driver_1, laps=laps, default="#ff8000")
+        color_d2 = _resolve_driver_color(session, driver_2, laps=laps, default="#1e41ff")
         if str(color_d1).lower() == str(color_d2).lower():
             color_d2 = "#ffffff" if color_d1 != "#ffffff" else "#f5a623"
 
@@ -184,8 +232,8 @@ def plot_top_2_telemetry(session, compact=False):
         ax[4].set_ylabel(f"Δ {driver_1}-{driver_2} (s)", color='#f0f3f6', fontsize=9)
         ax[4].set_xlabel("Distance (m)", color='#f0f3f6', fontsize=9)
 
-        event_name = session.event.EventName if session.event is not None else "Session"
-        fig.suptitle(f"{event_name} - {session.name}\n{driver_1} vs {driver_2} Fastest Lap Telemetry", color='#f0f3f6', family='monospace', fontsize=10, weight='bold')
+        event_name = session.event.EventName if hasattr(session, 'event') and session.event is not None else "Session"
+        fig.suptitle(f"{event_name} - {getattr(session, 'name', 'Session')}\n{driver_1} vs {driver_2} Fastest Lap Telemetry", color='#f0f3f6', family='monospace', fontsize=10, weight='bold')
         fig.tight_layout()
         st.pyplot(fig, use_container_width=True)
         plt.close(fig)
@@ -198,8 +246,8 @@ def plot_top_2_telemetry(session, compact=False):
             fig_size = (7.6, 4.4) if compact else (10, 5.2)
             fig, ax = plt.subplots(figsize=fig_size)
             _set_retro_style(fig, [ax])
-            c1 = get_team_color(driver_1, default="#ff8000")
-            c2 = get_team_color(driver_2, default="#1e41ff")
+            c1 = _resolve_driver_color(session, driver_1, laps=laps, default="#ff8000")
+            c2 = _resolve_driver_color(session, driver_2, laps=laps, default="#1e41ff")
             if str(c1).lower() == str(c2).lower():
                 c2 = "#ffffff" if c1 != "#ffffff" else "#f5a623"
             ax.plot(d1_laps['LapNumber'], d1_laps['LapTime'].dt.total_seconds(), color=c1, label=f"{driver_1} Pace", linewidth=2.0, marker='o', markersize=3)
@@ -218,8 +266,8 @@ def plot_top_2_telemetry(session, compact=False):
         return
 
 
-def plot_lap_times(session, compact=False):
-    laps = _safe_laps(session)
+def plot_lap_times(session, compact=False, laps_override=None):
+    laps = _safe_laps(session, laps_override=laps_override)
     if laps is None or laps.empty:
         st.warning("No lap time data available.")
         return
@@ -234,11 +282,14 @@ def plot_lap_times(session, compact=False):
     fig, ax = plt.subplots(figsize=fig_size)
     _set_retro_style(fig, [ax])
 
+    used_colors = set()
     for drv in drivers:
         drv_laps = _pick_quicklaps(_pick_driver_laps(laps, drv))
         if not drv_laps.empty:
-            color = get_team_color(drv)
-            ax.plot(drv_laps['LapNumber'], drv_laps['LapTime'].dt.total_seconds(), color=color, label=drv, alpha=0.85, linewidth=1.4)
+            color = _resolve_driver_color(session, drv, laps=laps)
+            linestyle = "--" if color.lower() in used_colors else "-"
+            used_colors.add(color.lower())
+            ax.plot(drv_laps['LapNumber'], drv_laps['LapTime'].dt.total_seconds(), color=color, linestyle=linestyle, label=drv, alpha=0.85, linewidth=1.4)
 
     ax.set_xlabel("Lap Number", color='#f0f3f6', fontsize=9)
     ax.set_ylabel("Lap Time (s)", color='#f0f3f6', fontsize=9)
@@ -253,8 +304,8 @@ def plot_lap_times(session, compact=False):
     plt.close(fig)
 
 
-def plot_driver_positions(session, compact=False):
-    laps = _safe_laps(session)
+def plot_driver_positions(session, compact=False, laps_override=None):
+    laps = _safe_laps(session, laps_override=laps_override)
     if laps is None or laps.empty:
         st.warning("No position data available.")
         return
@@ -269,12 +320,15 @@ def plot_driver_positions(session, compact=False):
     fig, ax = plt.subplots(figsize=fig_size)
     _set_retro_style(fig, [ax])
 
+    used_colors = set()
     for drv in drivers:
         drv_laps = _pick_driver_laps(laps, drv)
         drv_laps = drv_laps.dropna(subset=['Position'])
         if not drv_laps.empty:
-            color = get_team_color(drv)
-            ax.plot(drv_laps['LapNumber'], drv_laps['Position'], color=color, label=drv, alpha=0.85, linewidth=1.8)
+            color = _resolve_driver_color(session, drv, laps=laps)
+            linestyle = "--" if color.lower() in used_colors else "-"
+            used_colors.add(color.lower())
+            ax.plot(drv_laps['LapNumber'], drv_laps['Position'], color=color, linestyle=linestyle, label=drv, alpha=0.85, linewidth=1.8)
 
     max_pos = min(22, max(20, len(drivers)))
     ax.set_ylim(max_pos + 0.5, 0.5)
@@ -293,8 +347,8 @@ def plot_driver_positions(session, compact=False):
     plt.close(fig)
 
 
-def plot_tyre_strategy_timeline(session, max_drivers=20, compact=False):
-    source_laps = _safe_laps(session)
+def plot_tyre_strategy_timeline(session, max_drivers=20, compact=False, laps_override=None):
+    source_laps = _safe_laps(session, laps_override=laps_override)
     if source_laps is None or source_laps.empty:
         st.warning("No lap data available for tyre strategy.")
         return
@@ -307,16 +361,25 @@ def plot_tyre_strategy_timeline(session, max_drivers=20, compact=False):
         try:
             import sessions
             get_openf1_stints = getattr(sessions, "get_openf1_stints", None)
-            if get_openf1_stints is not None:
+            if get_openf1_stints is not None and session is not None:
                 ev = getattr(session, "event", None)
-                year = getattr(session, "event", {}).get("Year") if hasattr(session, "event") and isinstance(session.event, dict) else (getattr(ev, "Year", None) if ev is not None else None)
-                r_name = getattr(session, "event", {}).get("EventName") if hasattr(session, "event") and isinstance(session.event, dict) else (getattr(ev, "EventName", None) if ev is not None else None)
-                if not year and hasattr(session, "date"):
+                year = None
+                r_name = None
+                if isinstance(ev, dict):
+                    year = ev.get("Year")
+                    r_name = ev.get("EventName")
+                elif ev is not None:
+                    ev_date = getattr(ev, "EventDate", None)
+                    if ev_date is not None and pd.notna(ev_date):
+                        year = ev_date.year
+                    r_name = getattr(ev, "EventName", None)
+                if not year and hasattr(session, "date") and pd.notna(session.date):
                     year = session.date.year
                 if not r_name and hasattr(session, "name"):
                     r_name = session.name
+                s_type = str(getattr(session, "name", "Race") or "Race")
                 if year and r_name:
-                    openf1_stints = get_openf1_stints(int(year), str(r_name), "Race")
+                    openf1_stints = get_openf1_stints(int(year), str(r_name), s_type)
         except Exception:
             openf1_stints = None
 
@@ -449,8 +512,9 @@ def plot_tyre_strategy_timeline(session, max_drivers=20, compact=False):
         fontsize="x-small",
     )
 
-    event_name = session.event.EventName if session.event is not None else "Session"
-    fig.suptitle(f"{event_name} - {session.name} Tyre Strategy Timeline", color="#f0f3f6", family="monospace", fontsize=10, weight="bold")
+    event_name = session.event.EventName if hasattr(session, "event") and session.event is not None else "Session"
+    s_name = getattr(session, "name", "Race")
+    fig.suptitle(f"{event_name} - {s_name} Tyre Strategy Timeline", color="#f0f3f6", family="monospace", fontsize=10, weight="bold")
     fig.tight_layout()
     st.pyplot(fig, use_container_width=True)
     plt.close(fig)
@@ -483,12 +547,7 @@ def plot_driver_telemetry_comparison(driver, session1, session2, name1="Qualifyi
         st.info(f"Detailed 10Hz telemetry comparison unavailable for {driver} ({e}).")
         return
 
-    try:
-        color1 = fastf1.plotting.get_driver_color(driver, session1)
-    except Exception:
-        color1 = None
-    if not color1:
-        color1 = get_team_color(driver, default="#ff8000")
+    color1 = _resolve_driver_color(session1, driver, laps=laps1, default="#ff8000")
 
     color2 = "#ffffff" if color1 != "#ffffff" else "#f5a623"
 
@@ -523,7 +582,7 @@ def plot_driver_telemetry_comparison(driver, session1, session2, name1="Qualifyi
     ax[4].set_ylabel(f"Δ {name1}-{name2} (s)", color='#f0f3f6', fontsize=9)
     ax[4].set_xlabel("Distance (m)", color='#f0f3f6', fontsize=9)
 
-    event_name = session1.event.EventName if session1.event is not None else "Session"
+    event_name = session1.event.EventName if hasattr(session1, 'event') and session1.event is not None else "Session"
     fig.suptitle(f"{event_name}\n{driver} - {name1} vs {name2} Fastest Lap Telemetry", color='#f0f3f6', family='monospace', fontsize=10, weight='bold')
     fig.tight_layout()
     st.pyplot(fig, use_container_width=True)
@@ -569,9 +628,10 @@ def plot_micro_sector_dominance(session, p1_drv=None, p2_drv=None, num_sectors=2
         st.info("Insufficient driver data to render micro-sector dominance.")
         return None
 
+    fig = None
     try:
-        color_d1 = get_team_color(driver_1, default="#ff8000")
-        color_d2 = get_team_color(driver_2, default="#1e41ff")
+        color_d1 = _resolve_driver_color(session, driver_1, laps=laps, default="#ff8000")
+        color_d2 = _resolve_driver_color(session, driver_2, laps=laps, default="#1e41ff")
         if str(color_d1).lower() == str(color_d2).lower():
             color_d2 = "#ffffff" if color_d1 != "#ffffff" else "#f5a623"
 
@@ -675,9 +735,13 @@ def plot_micro_sector_dominance(session, p1_drv=None, p2_drv=None, num_sectors=2
                     c_xy_raw = c_df[["X", "Y"]].to_numpy()
                     cx_rot, cy_rot = _rotate_points(c_xy_raw, rot)
                     for idx, (_, c_row) in enumerate(c_df.iterrows()):
-                        t_num = str(c_row.get("Number", idx + 1))
+                        raw_num = c_row.get("Number", idx + 1)
+                        try:
+                            t_num = int(float(raw_num)) if pd.notna(raw_num) else (idx + 1)
+                        except (TypeError, ValueError):
+                            t_num = idx + 1
                         # Only label every corner if <= 16 corners, else every other
-                        if len(c_df) <= 16 or int(t_num) % 2 == 1:
+                        if len(c_df) <= 16 or t_num % 2 == 1:
                             ax.scatter([cx_rot[idx]], [cy_rot[idx]], color="#262c36", s=32, zorder=4, edgecolors="#8b949e", linewidths=0.6)
                             ax.annotate(f"T{t_num}", (cx_rot[idx], cy_rot[idx]), color="#8b949e", fontsize=6.8, fontweight="bold", fontfamily="monospace", ha="center", va="center", bbox=dict(boxstyle="circle,pad=0.2", fc="#161b22", ec="#262c36", lw=0.6), zorder=5)
             except Exception:
@@ -700,10 +764,12 @@ def plot_micro_sector_dominance(session, p1_drv=None, p2_drv=None, num_sectors=2
             "pct_2": pct_2,
             "total_sectors": num_sectors,
             "unit_label": "SECTORS",
-            "d1_lap_time": str(laps_d1["LapTime"]).split()[-1][:8] if pd.notna(laps_d1.get("LapTime")) else "-",
-            "d2_lap_time": str(laps_d2["LapTime"]).split()[-1][:8] if pd.notna(laps_d2.get("LapTime")) else "-",
+            "d1_lap_time": format_timing_value(laps_d1.get("LapTime")),
+            "d2_lap_time": format_timing_value(laps_d2.get("LapTime")),
         }
     except Exception:
+        if fig is not None:
+            plt.close(fig)
         st.info("Micro-sector dominance overlay unavailable for this session.")
         return None
 
@@ -737,8 +803,8 @@ def compute_corner_telemetry_matrix(session, p1_drv=None, p2_drv=None):
 
 
     try:
-        color_d1 = get_team_color(driver_1, default="#ff8000")
-        color_d2 = get_team_color(driver_2, default="#1e41ff")
+        color_d1 = _resolve_driver_color(session, driver_1, laps=laps, default="#ff8000")
+        color_d2 = _resolve_driver_color(session, driver_2, laps=laps, default="#1e41ff")
         if str(color_d1).lower() == str(color_d2).lower():
             color_d2 = "#ffffff" if color_d1 != "#ffffff" else "#f5a623"
 
@@ -765,12 +831,16 @@ def compute_corner_telemetry_matrix(session, p1_drv=None, p2_drv=None):
         d2_wins = 0
 
         for _, c in corners.iterrows():
-            t_num = int(c.get("Number", len(rows) + 1))
+            raw_num = c.get("Number", len(rows) + 1)
+            try:
+                t_num = int(float(raw_num)) if pd.notna(raw_num) else (len(rows) + 1)
+            except (TypeError, ValueError):
+                t_num = len(rows) + 1
             apex_dist = float(c["Distance"])
 
             # Apex speed window: [apex - 70m, apex + 50m]
-            w1 = tel_1[(tel_1["Distance"] >= apex_dist - 70) & (tel_1["Distance"] <= apex_dist + 50)]
-            w2 = tel_2[(tel_2["Distance"] >= apex_dist - 70) & (tel_2["Distance"] <= apex_dist + 50)]
+            w1 = tel_1[(tel_1["Distance"] >= apex_dist - 70) & (tel_1["Distance"] <= apex_dist + 50)].dropna(subset=["Speed"])
+            w2 = tel_2[(tel_2["Distance"] >= apex_dist - 70) & (tel_2["Distance"] <= apex_dist + 50)].dropna(subset=["Speed"])
             if w1.empty or w2.empty:
                 continue
 
@@ -808,8 +878,8 @@ def compute_corner_telemetry_matrix(session, p1_drv=None, p2_drv=None):
                 "Δ Spd (km/h)": f"{delta:+.1f}",
                 f"{driver_1} Gear": f"G{g1}" if g1 != "-" else "-",
                 f"{driver_2} Gear": f"G{g2}" if g2 != "-" else "-",
-                f"{driver_1} Brake": f"{b1_dist}m" if b1_dist else "-",
-                f"{driver_2} Brake": f"{b2_dist}m" if b2_dist else "-",
+                f"{driver_1} Brake": f"{b1_dist}m" if b1_dist is not None else "-",
+                f"{driver_2} Brake": f"{b2_dist}m" if b2_dist is not None else "-",
                 "Advantage": adv,
                 "_delta_val": delta,
                 "_s1": s1,
@@ -836,15 +906,16 @@ def compute_corner_telemetry_matrix(session, p1_drv=None, p2_drv=None):
         return None
 
 
-def plot_tyre_degradation_curves(session, compact=False):
+def plot_tyre_degradation_curves(session, compact=False, laps_override=None):
     """Plots lap pace versus tyre age curves for each tyre compound in the race,
     fitting degradation trendlines on clean green-flag laps.
     """
-    laps = _safe_laps(session)
+    laps = _safe_laps(session, laps_override=laps_override)
     if laps is None or laps.empty or "Compound" not in laps.columns:
         st.info("Tyre compound data unavailable for degradation curves.")
         return None
 
+    fig = None
     try:
         # Filter clean racing laps
         clean = laps[
@@ -923,13 +994,15 @@ def plot_tyre_degradation_curves(session, compact=False):
         ax.grid(color="#262c36", alpha=0.55, linewidth=0.7)
         ax.legend(facecolor="#161b22", edgecolor="#262c36", labelcolor="#f0f3f6", fontsize="small", loc="upper left")
 
-        event_name = session.event.EventName if session.event is not None else "Session"
+        event_name = session.event.EventName if hasattr(session, "event") and session.event is not None else "Session"
         fig.suptitle(f"{event_name} - Race Tyre Degradation Curves", color="#f0f3f6", family="monospace", fontsize=10, weight="bold")
         fig.tight_layout()
         st.pyplot(fig, use_container_width=True)
         plt.close(fig)
         return stats
     except Exception:
+        if fig is not None:
+            plt.close(fig)
         st.info("Tyre degradation model could not be computed for this session.")
         return None
 

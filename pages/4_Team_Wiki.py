@@ -1,3 +1,4 @@
+from html import escape
 import streamlit as st
 import pandas as pd
 from datetime import date
@@ -15,7 +16,7 @@ def render_team_box(team_profile, selected_season):
         st.markdown(
             f"""
             <div style="display: flex; align-items: center; gap: 12px; margin-bottom: 12px; border-left: 4px solid {team_color}; padding-left: 12px;">
-                <h2 style="margin: 0; padding: 0; color: #f0f3f6;">{team_profile['name']}</h2>
+                <h2 style="margin: 0; padding: 0; color: #f0f3f6;">{escape(str(team_profile['name']))}</h2>
                 <span style="font-family: 'JetBrains Mono', monospace; font-size: 0.70rem; font-weight: 700; color: {team_color}; background: rgba(255,255,255,0.04); border: 1px solid {team_color}; padding: 2px 8px; text-transform: uppercase;">TEAM DOSSIER</span>
             </div>
             """,
@@ -106,7 +107,7 @@ def render_team_box(team_profile, selected_season):
 
 TEAM_TROPHY_CABINET = {
     "ferrari": {"wcc": 16, "wdc": 15, "one_two": 85, "streak": "10 Wins (2002)"},
-    "mclaren": {"wcc": 9, "wdc": 13, "one_two": 49, "streak": "11 Wins (1988)"},
+    "mclaren": {"wcc": 10, "wdc": 13, "one_two": 49, "streak": "11 Wins (1988)"},
     "williams": {"wcc": 9, "wdc": 7, "one_two": 33, "streak": "7 Wins (1993)"},
     "mercedes": {"wcc": 8, "wdc": 9, "one_two": 59, "streak": "10 Wins (2016)"},
     "red_bull": {"wcc": 6, "wdc": 7, "one_two": 31, "streak": "15 Wins (2023)"},
@@ -488,9 +489,13 @@ ALIAS_MAP = {
     "lotus_f1": "alpine",
     "benetton": "alpine",
     "toleman": "alpine",
+    "racing_bulls": "rb",
     "alphatauri": "rb",
     "toro_rosso": "rb",
     "minardi": "rb",
+    "audi": "sauber",
+    "kick_sauber": "sauber",
+    "stake": "sauber",
     "bmw_sauber": "sauber",
     "alfa": "sauber",
     "alfa_romeo": "sauber",
@@ -564,21 +569,21 @@ def _render_top_constructors_summary() -> None:
             },
             {
                 "rank": "02",
+                "name": "McLaren",
+                "titles": 10,
+                "wins": 202,
+                "color": "#ff8000",
+                "badge": "10 WCC TITLES",
+                "era": "1974, 1984-85, 1988-91, 1998, 2024, 2025",
+            },
+            {
+                "rank": "03",
                 "name": "Williams Racing",
                 "titles": 9,
                 "wins": 114,
                 "color": "#64c4ff",
                 "badge": "9 WCC TITLES",
                 "era": "1980-81, 1986-87, 1992-94, 1996-97",
-            },
-            {
-                "rank": "03",
-                "name": "McLaren",
-                "titles": 9,
-                "wins": 188,
-                "color": "#ff8000",
-                "badge": "9 WCC TITLES",
-                "era": "1974, 1984-85, 1988-91, 1998, 2024",
             },
         ]
 

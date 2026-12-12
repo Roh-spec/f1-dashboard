@@ -7,7 +7,7 @@ from difflib import SequenceMatcher
 from html import escape
 from pathlib import Path
 
-os.environ.setdefault("MPLCONFIGDIR", os.path.join(os.getcwd(), "f1_cache", "matplotlib"))
+os.environ.setdefault("MPLCONFIGDIR", str(Path(__file__).resolve().parent / "f1_cache" / "matplotlib"))
 os.makedirs(os.environ["MPLCONFIGDIR"], exist_ok=True)
 
 import fastf1
@@ -397,7 +397,7 @@ def render_circuit_map(year: int, race_name: str, event) -> None:
 
 
 def find_circuit_image(event) -> Path | None:
-    circuit_dir = Path("circuits")
+    circuit_dir = Path(__file__).resolve().parent / "circuits"
     if not circuit_dir.exists():
         return None
 
@@ -426,7 +426,7 @@ def find_circuit_image(event) -> Path | None:
 
     # True Qatar GP detection (based on location/event name, not sponsor names)
     is_true_qatar = any(
-        c and any(term in str(c).lower() for term in ("lusail", "losail")) or str(c).lower() == "qatar grand prix"
+        c and (any(term in str(c).lower() for term in ("lusail", "losail")) or str(c).lower() == "qatar grand prix")
         for c in candidates
     )
 

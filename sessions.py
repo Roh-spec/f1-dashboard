@@ -1,7 +1,13 @@
 import os
 import json
+import re
+import threading
+import time
+import unicodedata
+from datetime import timedelta
 from email.utils import parsedate_to_datetime
-from urllib.error import URLError
+from functools import wraps
+from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
 from urllib.request import Request, urlopen
 import xml.etree.ElementTree as ET
@@ -45,6 +51,49 @@ _CACHE_READY = False
 ERGAST_BASE_URL = "https://api.jolpi.ca/ergast/f1"
 ERGAST_FALLBACK_BASE_URL = "https://ergast.com/api/f1"
 
+
+def _cache_non_empty(ttl: int = 3600):
+    """Thread-safe TTL cache that skips caching empty/None results."""
+    def decorator(func):
+        cache: dict[tuple, tuple[float, object]] = {}
+        lock = threading.Lock()
+
+        def _is_empty(val) -> bool:
+            if val is None:
+                return True
+            if isinstance(val, (dict, list, tuple, set)):
+                return len(val) == 0
+            if hasattr(val, "empty"):
+                return bool(val.empty)
+            return False
+
+        @wraps(func)
+        def wrapper(*args, **kwargs):
+            key = (args, tuple(sorted(kwargs.items())))
+            now = time.monotonic()
+            with lock:
+                entry = cache.get(key)
+                if entry is not None:
+                    ts, val = entry
+                    if now - ts < ttl:
+                        return val.copy() if hasattr(val, "copy") else val
+                    cache.pop(key, None)
+
+            result = func(*args, **kwargs)
+            if not _is_empty(result):
+                with lock:
+                    cache[key] = (now, result.copy() if hasattr(result, "copy") else result)
+            return result
+
+        def clear():
+            with lock:
+                cache.clear()
+
+        wrapper.clear = clear
+        return wrapper
+
+    return decorator
+
 STATIC_DRIVER_DIRECTORY = [
     {"driverId": "hamilton", "givenName": "Lewis", "familyName": "Hamilton", "nationality": "British"},
     {"driverId": "max_verstappen", "givenName": "Max", "familyName": "Verstappen", "nationality": "Dutch"},
@@ -68,8 +117,10 @@ STATIC_DRIVER_DIRECTORY = [
 ]
 
 TEAM_LEADERS = {
-    "alpine": "Oliver Oakes",
+    "alpine": "Flavio Briatore",
     "aston_martin": "Andy Cowell",
+    "audi": "Jonathan Wheatley",
+    "cadillac": "Graeme Lowdon",
     "ferrari": "Frederic Vasseur",
     "haas": "Ayao Komatsu",
     "mclaren": "Andrea Stella",
@@ -83,6 +134,8 @@ TEAM_LEADERS = {
 TEAM_PREVIOUS_NAMES = {
     "alpine": ["Renault", "Lotus F1 Team", "Benetton", "Toleman"],
     "aston_martin": ["Racing Point", "Force India", "Spyker", "Midland", "Jordan"],
+    "audi": ["Sauber", "Kick Sauber", "Alfa Romeo", "BMW Sauber"],
+    "cadillac": [],
     "ferrari": [],
     "haas": [],
     "mclaren": [],
@@ -102,6 +155,10 @@ TEAM_LINEAGE = {
         "aliases": ["aston_martin", "racing_point", "force_india", "spyker", "midland", "jordan"],
         "previous_names": ["Force India", "Jordan", "Midland", "Racing Point", "Spyker"],
     },
+    "cadillac": {
+        "aliases": ["cadillac"],
+        "previous_names": [],
+    },
     "ferrari": {
         "aliases": ["ferrari"],
         "previous_names": [],
@@ -119,7 +176,7 @@ TEAM_LINEAGE = {
         "previous_names": ["Brawn GP", "Honda", "BAR", "Tyrrell"],
     },
     "rb": {
-        "aliases": ["rb", "alphatauri", "toro_rosso", "minardi"],
+        "aliases": ["rb", "racing_bulls", "alphatauri", "toro_rosso", "minardi"],
         "previous_names": ["AlphaTauri", "Minardi", "Toro Rosso"],
     },
     "red_bull": {
@@ -127,8 +184,8 @@ TEAM_LINEAGE = {
         "previous_names": ["Jaguar", "Stewart"],
     },
     "sauber": {
-        "aliases": ["sauber", "bmw_sauber", "alfa", "alfa_romeo"],
-        "previous_names": ["Alfa Romeo", "BMW Sauber"],
+        "aliases": ["sauber", "audi", "kick_sauber", "stake", "bmw_sauber", "alfa", "alfa_romeo"],
+        "previous_names": ["Alfa Romeo", "BMW Sauber", "Kick Sauber", "Sauber"],
     },
     "williams": {
         "aliases": ["williams"],
@@ -136,7 +193,7 @@ TEAM_LINEAGE = {
     },
 }
 
-# Complete historical World Constructors' Championships (1958 - 2024)
+# Complete historical World Constructors' Championships (1958 - 2025)
 HISTORICAL_WCC = [
     {"season": 1958, "constructorId": "vanwall", "constructorName": "Vanwall", "points": 48.0, "drivers": "Stirling Moss, Tony Brooks"},
     {"season": 1959, "constructorId": "cooper", "constructorName": "Cooper-Climax", "points": 40.0, "drivers": "Jack Brabham, Bruce McLaren"},
@@ -205,9 +262,10 @@ HISTORICAL_WCC = [
     {"season": 2022, "constructorId": "red_bull", "constructorName": "Red Bull-RBPT", "points": 759.0, "drivers": "Max Verstappen, Sergio Perez"},
     {"season": 2023, "constructorId": "red_bull", "constructorName": "Red Bull-Honda RBPT", "points": 860.0, "drivers": "Max Verstappen, Sergio Perez"},
     {"season": 2024, "constructorId": "mclaren", "constructorName": "McLaren-Mercedes", "points": 666.0, "drivers": "Lando Norris, Oscar Piastri"},
+    {"season": 2025, "constructorId": "mclaren", "constructorName": "McLaren-Mercedes", "points": 833.0, "drivers": "Lando Norris, Oscar Piastri"},
 ]
 
-# Complete historical World Drivers' Championships (1950 - 2024)
+# Complete historical World Drivers' Championships (1950 - 2025)
 HISTORICAL_WDC = [
     {"season": 1950, "constructorId": "alfa", "driverName": "Giuseppe Farina", "points": 30.0},
     {"season": 1951, "constructorId": "alfa", "driverName": "Juan Manuel Fangio", "points": 31.0},
@@ -284,15 +342,17 @@ HISTORICAL_WDC = [
     {"season": 2022, "constructorId": "red_bull", "driverName": "Max Verstappen", "points": 454.0},
     {"season": 2023, "constructorId": "red_bull", "driverName": "Max Verstappen", "points": 575.0},
     {"season": 2024, "constructorId": "red_bull", "driverName": "Max Verstappen", "points": 429.0},
+    {"season": 2025, "constructorId": "mclaren", "driverName": "Lando Norris", "points": 423.0},
 ]
 
 
 def _resolve_team_lineage(constructor_id):
-    for _, lineage in TEAM_LINEAGE.items():
+    for canonical_id, lineage in TEAM_LINEAGE.items():
         if constructor_id in lineage.get("aliases", []):
-            return lineage
+            return {**lineage, "canonical_id": canonical_id}
 
     return {
+        "canonical_id": constructor_id,
         "aliases": [constructor_id],
         "previous_names": TEAM_PREVIOUS_NAMES.get(constructor_id, []),
     }
@@ -430,6 +490,50 @@ def get_race_laps_fallback(year: int, round_num: int):
     return df
 
 
+def _normalize_ascii(text: str) -> str:
+    norm = unicodedata.normalize("NFKD", str(text or ""))
+    return "".join(ch for ch in norm if not unicodedata.combining(ch)).lower().strip()
+
+
+_OPENF1_RACE_LOCATIONS = {
+    "bahrain": "sakhir",
+    "sakhir": "sakhir",
+    "saudi arabian": "jeddah",
+    "australian": "melbourne",
+    "japanese": "suzuka",
+    "chinese": "shanghai",
+    "miami": "miami",
+    "emilia romagna": "imola",
+    "monaco": "monaco",
+    "canadian": "montreal",
+    "spanish": "barcelona",
+    "austrian": "spielberg",
+    "british": "silverstone",
+    "hungarian": "budapest",
+    "belgian": "spa",
+    "dutch": "zandvoort",
+    "italian": "monza",
+    "azerbaijan": "baku",
+    "singapore": "singapore",
+    "united states": "austin",
+    "mexico city": "mexico city",
+    "mexican": "mexico city",
+    "sao paulo": "sao paulo",
+    "brazilian": "interlagos",
+    "las vegas": "las vegas",
+    "qatar": "lusail",
+    "abu dhabi": "yas",
+    "french": "castellet",
+    "portuguese": "portimao",
+    "turkish": "istanbul",
+    "russian": "sochi",
+    "styrian": "spielberg",
+    "tuscan": "mugello",
+    "eifel": "nurburgring",
+    "madrid": "madrid",
+}
+
+
 @st.cache_data(ttl=86400)
 def get_openf1_session_key(year: int, race_name: str, session_name: str) -> int | None:
     """Resolve an OpenF1 session_key for a given year, race_name, and session."""
@@ -439,18 +543,33 @@ def get_openf1_session_key(year: int, race_name: str, session_name: str) -> int 
         r = requests.get(url, timeout=5)
         if r.status_code != 200:
             return None
-        sessions = r.json()
-        if not sessions:
+        sessions_list = r.json()
+        if not isinstance(sessions_list, list) or not sessions_list:
             return None
 
-        clean_rname = str(race_name).lower().replace("grand prix", "").strip()
+        clean_rname = _normalize_ascii(str(race_name)).replace("grand prix", "").strip()
+        target_loc = _OPENF1_RACE_LOCATIONS.get(clean_rname)
+
         matched_sessions = []
-        for s in sessions:
-            c_name = str(s.get("country_name", "")).lower()
-            loc = str(s.get("location", "")).lower()
-            c_short = str(s.get("circuit_short_name", "")).lower()
-            if clean_rname and (clean_rname in c_name or clean_rname in loc or clean_rname in c_short or c_name in clean_rname):
-                matched_sessions.append(s)
+        if target_loc:
+            for s in sessions_list:
+                loc = _normalize_ascii(s.get("location", ""))
+                c_short = _normalize_ascii(s.get("circuit_short_name", ""))
+                if target_loc in loc or target_loc in c_short:
+                    matched_sessions.append(s)
+
+        if not matched_sessions and clean_rname:
+            for s in sessions_list:
+                loc = _normalize_ascii(s.get("location", ""))
+                c_short = _normalize_ascii(s.get("circuit_short_name", ""))
+                if clean_rname in loc or clean_rname in c_short or (loc and loc in clean_rname):
+                    matched_sessions.append(s)
+
+        if not matched_sessions and clean_rname:
+            for s in sessions_list:
+                c_name = _normalize_ascii(s.get("country_name", ""))
+                if clean_rname in c_name or (c_name and c_name in clean_rname):
+                    matched_sessions.append(s)
 
         if not matched_sessions:
             return None
@@ -527,15 +646,15 @@ def get_openf1_race_control(year: int, race_name: str, session_name: str = "Race
         records = []
         for row in data:
             msg = str(row.get("message", "")).upper()
-            flag = str(row.get("flag", "")).upper()
+            flag = str(row.get("flag", "")).upper().strip()
             lap = row.get("lap_number")
 
             cat = None
-            if "RED" in flag or "RED FLAG" in msg:
+            if flag == "RED" or re.search(r"\bRED\s+FLAG\b", msg):
                 cat = "Red Flag"
-            elif "VIRTUAL SAFETY CAR" in msg or "VSC" in msg:
+            elif "VIRTUAL SAFETY CAR" in msg or re.search(r"\bVSC\b", msg):
                 cat = "VSC"
-            elif "SAFETY CAR" in msg:
+            elif re.search(r"\bSAFETY CAR\b", msg):
                 cat = "Safety Car"
             elif "PENALTY" in msg:
                 cat = "Penalty"
@@ -554,6 +673,46 @@ def get_openf1_race_control(year: int, race_name: str, session_name: str = "Race
         return None
     except Exception:
         return None
+
+
+def extract_race_control_incidents(msgs) -> pd.DataFrame:
+    """Categorize race-control messages without substring false positives."""
+    cols = ["Lap", "Category", "Message"]
+    if msgs is None or getattr(msgs, "empty", True) or "Message" not in msgs:
+        return pd.DataFrame(columns=cols)
+
+    records = []
+    for _, row in msgs.iterrows():
+        raw_msg = row.get("Message")
+        if pd.isna(raw_msg):
+            continue
+        msg_text = str(raw_msg)
+        msg_upper = msg_text.upper()
+
+        cat = None
+        if re.search(r"\bRED\s+FLAG\b", msg_upper):
+            cat = "Red Flag"
+        elif "VIRTUAL SAFETY CAR" in msg_upper or re.search(r"\bVSC\b", msg_upper):
+            cat = "VSC"
+        elif re.search(r"\bSAFETY CAR\b", msg_upper):
+            cat = "Safety Car"
+        elif "PENALTY" in msg_upper:
+            cat = "Penalty"
+        elif "INVESTIGATION" in msg_upper:
+            cat = "Investigation"
+
+        if cat:
+            records.append(
+                {
+                    "Lap": row.get("Lap", pd.NA),
+                    "Category": cat,
+                    "Message": msg_text,
+                }
+            )
+
+    if not records:
+        return pd.DataFrame(columns=cols)
+    return pd.DataFrame(records, columns=cols)
 
 
 @st.cache_data(ttl=86400)
@@ -620,9 +779,13 @@ def get_openf1_stints(year: int, race_name: str, session_name: str = "Race"):
     try:
         url_s = f"https://api.openf1.org/v1/stints?session_key={s_key}"
         url_d = f"https://api.openf1.org/v1/drivers?session_key={s_key}"
-        stints = requests.get(url_s, timeout=5).json()
-        drivers = requests.get(url_d, timeout=5).json()
-        if not stints or not drivers:
+        rs = requests.get(url_s, timeout=5)
+        rd = requests.get(url_d, timeout=5)
+        if rs.status_code != 200 or rd.status_code != 200:
+            return None
+        stints = rs.json()
+        drivers = rd.json()
+        if not isinstance(stints, list) or not isinstance(drivers, list) or not stints or not drivers:
             return None
         df_s = pd.DataFrame(stints)
         df_d = pd.DataFrame(drivers)
@@ -637,7 +800,7 @@ def get_openf1_stints(year: int, race_name: str, session_name: str = "Race"):
         return None
 
 
-@st.cache_data
+@st.cache_data(ttl=86400)
 def get_schedule(year):
     return fastf1.get_event_schedule(year)
 
@@ -754,7 +917,7 @@ def load_session_data(year, race_name, session_name, *args, **kwargs):
     return None, None, None
 
 
-@st.cache_data(ttl=3600)
+@_cache_non_empty(ttl=3600)
 def get_driver_standings(year, round_num):
     try:
         ergast = Ergast()
@@ -770,10 +933,12 @@ def get_driver_standings(year, round_num):
                 records = []
                 for r in rows:
                     drv = r.get("Driver", {})
+                    constructors = [c.get("name", "") for c in r.get("Constructors", []) if c.get("name")]
                     records.append({
                         "position": r.get("position", ""),
                         "givenName": drv.get("givenName", ""),
                         "familyName": drv.get("familyName", ""),
+                        "constructorNames": constructors,
                         "points": float(r.get("points", 0)),
                         "wins": int(r.get("wins", 0)),
                     })
@@ -783,7 +948,7 @@ def get_driver_standings(year, round_num):
         return pd.DataFrame()
 
 
-@st.cache_data(ttl=3600)
+@_cache_non_empty(ttl=3600)
 def get_constructor_standings(year, round_num):
     try:
         ergast = Ergast()
@@ -833,8 +998,8 @@ def format_timing_value(value, empty="-"):
     if pd.isna(value):
         return empty
 
-    if isinstance(value, pd.Timedelta):
-        total_seconds = value.total_seconds()
+    if isinstance(value, (pd.Timedelta, timedelta)):
+        total_seconds = pd.Timedelta(value).total_seconds()
         if total_seconds < 0:
             return str(value)
         minutes = int(total_seconds // 60)
@@ -929,19 +1094,34 @@ def get_motorsport_news(limit=8):
     return stories[:limit]
 
 
-def _fetch_json(url):
-    try:
-        request = Request(
-            url,
-            headers={"User-Agent": "Mozilla/5.0 (compatible; F1-Retro-Dashboard/1.0)"},
-        )
-        with urlopen(request, timeout=10) as response:
-            return json.loads(response.read().decode("utf-8"))
-    except (URLError, TimeoutError, ValueError, json.JSONDecodeError):
-        return {}
+def _fetch_json(url, retries: int = 3):
+    for attempt in range(retries + 1):
+        try:
+            request = Request(
+                url,
+                headers={"User-Agent": "Mozilla/5.0 (compatible; F1-Retro-Dashboard/1.0)"},
+            )
+            with urlopen(request, timeout=10) as response:
+                return json.loads(response.read().decode("utf-8"))
+        except HTTPError as err:
+            if err.code in (429, 502, 503, 504) and attempt < retries:
+                retry_after = err.headers.get("Retry-After") if err.headers else None
+                try:
+                    wait = min(4.0, float(retry_after)) if retry_after else 0.6 * (2 ** attempt)
+                except (TypeError, ValueError):
+                    wait = 0.6 * (2 ** attempt)
+                time.sleep(wait)
+                continue
+            return {}
+        except (URLError, TimeoutError, ValueError, json.JSONDecodeError):
+            if attempt < retries:
+                time.sleep(0.4 * (attempt + 1))
+                continue
+            return {}
+    return {}
 
 
-@st.cache_data(ttl=3600)
+@_cache_non_empty(ttl=3600)
 def _fetch_ergast_path(path):
     for base_url in (ERGAST_BASE_URL, ERGAST_FALLBACK_BASE_URL):
         payload = _fetch_json(f"{base_url}/{path}")
@@ -950,10 +1130,31 @@ def _fetch_ergast_path(path):
     return {}
 
 
-@st.cache_data(ttl=3600)
+@_cache_non_empty(ttl=3600)
 def get_driver_directory():
-    payload = _fetch_ergast_path("drivers.json?limit=1000")
-    drivers = payload.get("MRData", {}).get("DriverTable", {}).get("Drivers", [])
+    import concurrent.futures
+
+    first_payload = _fetch_ergast_path("drivers.json?limit=100&offset=0")
+    mr_data = first_payload.get("MRData", {})
+    drivers = list(mr_data.get("DriverTable", {}).get("Drivers", []))
+
+    try:
+        total = int(mr_data.get("total", len(drivers)) or len(drivers))
+    except (TypeError, ValueError):
+        total = len(drivers)
+
+    if drivers and total > len(drivers):
+        offsets = list(range(len(drivers), total, 100))
+
+        def _fetch_drivers_page(offset):
+            payload = _fetch_ergast_path(f"drivers.json?limit=100&offset={offset}")
+            return payload.get("MRData", {}).get("DriverTable", {}).get("Drivers", [])
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
+            for page_drivers in executor.map(_fetch_drivers_page, offsets):
+                if page_drivers:
+                    drivers.extend(page_drivers)
+
     if not drivers:
         drivers = STATIC_DRIVER_DIRECTORY
 
@@ -965,32 +1166,58 @@ def get_driver_directory():
     return directory
 
 
-@st.cache_data(ttl=3600)
+@_cache_non_empty(ttl=3600)
 def get_drivers_for_season(season):
-    payload = _fetch_ergast_path(f"{int(season)}/results.json?limit=2000")
-    races = payload.get("MRData", {}).get("RaceTable", {}).get("Races", [])
-
     drivers = []
     seen_driver_ids = set()
-    for race in races:
-        for result in race.get("Results", []):
-            driver = result.get("Driver", {})
+
+    # driverStandings returns every driver who entered a race in a single request
+    standings_payload = _fetch_ergast_path(f"{int(season)}/driverStandings.json?limit=100")
+    standings_list = standings_payload.get("MRData", {}).get("StandingsTable", {}).get("StandingsLists", [])
+    if standings_list:
+        standings_rows = standings_list[0].get("DriverStandings", [])
+        for row in standings_rows:
+            driver = row.get("Driver", {})
             driver_id = driver.get("driverId")
-            if not driver_id or driver_id in seen_driver_ids:
-                continue
-            seen_driver_ids.add(driver_id)
-            drivers.append(driver)
+            if driver_id and driver_id not in seen_driver_ids:
+                seen_driver_ids.add(driver_id)
+                drivers.append(driver)
 
     if not drivers:
-        payload = _fetch_ergast_path(f"{int(season)}/drivers.json?limit=1000")
+        offset = 0
+        while True:
+            payload = _fetch_ergast_path(f"{int(season)}/results.json?limit=100&offset={offset}")
+            mr_data = payload.get("MRData", {})
+            races = mr_data.get("RaceTable", {}).get("Races", [])
+            if not races:
+                break
+
+            page_result_count = 0
+            for race in races:
+                race_results = race.get("Results", [])
+                page_result_count += len(race_results)
+                for result in race_results:
+                    driver = result.get("Driver", {})
+                    driver_id = driver.get("driverId")
+                    if not driver_id or driver_id in seen_driver_ids:
+                        continue
+                    seen_driver_ids.add(driver_id)
+                    drivers.append(driver)
+
+            try:
+                total = int(mr_data.get("total", 0) or 0)
+            except (TypeError, ValueError):
+                total = 0
+
+            if page_result_count == 0:
+                break
+            offset += page_result_count
+            if total and offset >= total:
+                break
+
+    if not drivers:
+        payload = _fetch_ergast_path(f"{int(season)}/drivers.json?limit=100")
         drivers = payload.get("MRData", {}).get("DriverTable", {}).get("Drivers", [])
-
-    if not drivers:
-        standings_payload = _fetch_ergast_path(f"{int(season)}/driverStandings.json")
-        standings_list = standings_payload.get("MRData", {}).get("StandingsTable", {}).get("StandingsLists", [])
-        if standings_list:
-            standings_rows = standings_list[0].get("DriverStandings", [])
-            drivers = [row.get("Driver", {}) for row in standings_rows if row.get("Driver")]
 
     if not drivers:
         return pd.DataFrame(columns=["driverId", "givenName", "familyName", "nationality", "fullName"])
@@ -1003,7 +1230,7 @@ def get_drivers_for_season(season):
     return directory
 
 
-@st.cache_data(ttl=3600)
+@_cache_non_empty(ttl=3600)
 def get_teams_for_season(season):
     payload = _fetch_ergast_path(f"{int(season)}/constructors.json?limit=200")
     constructors = payload.get("MRData", {}).get("ConstructorTable", {}).get("Constructors", [])
@@ -1065,7 +1292,7 @@ def get_constructor_results_history(constructor_id):
         except (TypeError, ValueError):
             total = len(rows)
 
-        offset += len(race_page)
+        offset += sum(len(r.get("Results", [])) for r in race_page) or len(race_page)
         if new_count == 0 or offset >= total:
             break
 
@@ -1077,12 +1304,10 @@ def get_constructor_results_history(constructor_id):
     return history
 
 
-@st.cache_data(ttl=3600)
+@_cache_non_empty(ttl=3600)
 def get_constructor_season_driver_points(constructor_id, season):
     payload = _fetch_ergast_path(f"{int(season)}/constructors/{constructor_id}/results.json?limit=100")
     races = payload.get("MRData", {}).get("RaceTable", {}).get("Races", [])
-    if not races:
-        return pd.DataFrame(columns=["driverId", "driverName", "points", "starts"])
 
     driver_totals = {}
     for race in races:
@@ -1103,6 +1328,27 @@ def get_constructor_season_driver_points(constructor_id, season):
 
             driver_totals[driver_id]["points"] += points
             driver_totals[driver_id]["starts"] += 1
+
+    if int(season) >= 2021:
+        sprint_payload = _fetch_ergast_path(f"{int(season)}/constructors/{constructor_id}/sprint.json?limit=100")
+        sprint_races = sprint_payload.get("MRData", {}).get("RaceTable", {}).get("Races", [])
+        for race in sprint_races:
+            for result in race.get("SprintResults", []):
+                driver = result.get("Driver", {})
+                driver_id = driver.get("driverId")
+                if not driver_id:
+                    continue
+
+                full_name = f"{driver.get('givenName', '')} {driver.get('familyName', '')}".strip() or driver_id
+                try:
+                    sprint_points = float(result.get("points", 0.0))
+                except (TypeError, ValueError):
+                    sprint_points = 0.0
+
+                if driver_id not in driver_totals:
+                    driver_totals[driver_id] = {"driverName": full_name, "points": 0.0, "starts": 0}
+
+                driver_totals[driver_id]["points"] += sprint_points
 
     if not driver_totals:
         return pd.DataFrame(columns=["driverId", "driverName", "points", "starts"])
@@ -1125,13 +1371,13 @@ def get_constructor_season_driver_points(constructor_id, season):
 
 @st.cache_data(ttl=86400)
 def get_all_wcc_titles():
-    """Returns complete historical World Constructors' Championship titles (1958-2024)."""
+    """Returns complete historical World Constructors' Championship titles (1958-2025)."""
     return pd.DataFrame(HISTORICAL_WCC)
 
 
 @st.cache_data(ttl=86400)
 def get_all_wdc_titles():
-    """Returns complete historical World Drivers' Championship titles (1950-2024)."""
+    """Returns complete historical World Drivers' Championship titles (1950-2025)."""
     return pd.DataFrame(HISTORICAL_WDC)
 
 
@@ -1197,7 +1443,8 @@ def get_team_wiki_profile(constructor_id, constructor_name, selected_season):
         first_row = history.iloc[0]
         debut = f"{int(first_row['season'])} {first_row['raceName']}"
 
-    leader = TEAM_LEADERS.get(constructor_id, "Unknown")
+    canonical_id = lineage.get("canonical_id", constructor_id)
+    leader = TEAM_LEADERS.get(constructor_id) or TEAM_LEADERS.get(canonical_id, "Unknown")
 
     current_drivers_df = get_constructor_season_driver_points(constructor_id, int(selected_season))
     current_drivers = []
@@ -1258,7 +1505,7 @@ def get_driver_season_results(driver_id, season):
     payload = _fetch_ergast_path(f"{int(season)}/drivers/{driver_id}/results.json?limit=100")
     races = payload.get("MRData", {}).get("RaceTable", {}).get("Races", [])
 
-    rows = []
+    round_data = {}
     for race in races:
         results = race.get("Results", [])
         if not results:
@@ -1275,17 +1522,42 @@ def get_driver_season_results(driver_id, season):
         except (TypeError, ValueError):
             points = 0.0
 
-        rows.append(
-            {
-                "Round": round_num,
-                "RaceName": race.get("raceName", f"Round {round_num}"),
-                "points": points,
-            }
-        )
+        round_data[round_num] = {
+            "Round": round_num,
+            "RaceName": race.get("raceName", f"Round {round_num}"),
+            "points": points,
+        }
 
-    if rows:
-        df = pd.DataFrame(rows)
-        df = df.drop_duplicates(subset=["Round"]).sort_values("Round").reset_index(drop=True)
+    if int(season) >= 2021:
+        sprint_payload = _fetch_ergast_path(f"{int(season)}/drivers/{driver_id}/sprint.json?limit=100")
+        sprint_races = sprint_payload.get("MRData", {}).get("RaceTable", {}).get("Races", [])
+        for race in sprint_races:
+            sprint_results = race.get("SprintResults", [])
+            if not sprint_results:
+                continue
+            try:
+                round_num = int(race.get("round", 0) or 0)
+            except (TypeError, ValueError):
+                round_num = 0
+            if round_num <= 0:
+                continue
+            try:
+                sprint_points = float(sprint_results[0].get("points", 0.0))
+            except (TypeError, ValueError):
+                sprint_points = 0.0
+
+            if round_num in round_data:
+                round_data[round_num]["points"] += sprint_points
+            else:
+                round_data[round_num] = {
+                    "Round": round_num,
+                    "RaceName": race.get("raceName", f"Round {round_num}"),
+                    "points": sprint_points,
+                }
+
+    if round_data:
+        df = pd.DataFrame(list(round_data.values()))
+        df = df.sort_values("Round").reset_index(drop=True)
         return df
 
     history = get_driver_results_history(driver_id)
@@ -1430,7 +1702,7 @@ def get_driver_results_history(driver_id):
     return history
 
 
-@st.cache_data(ttl=3600)
+@_cache_non_empty(ttl=3600)
 def get_season_driver_standings(season):
     payload = _fetch_ergast_path(f"{season}/driverStandings.json")
     standings = payload.get("MRData", {}).get("StandingsTable", {}).get("StandingsLists", [])
@@ -1502,20 +1774,31 @@ def get_driver_season_totals(driver_id):
     return season_totals
 
 
+def get_driver_season_team(driver_id: str, season: int) -> str:
+    """Resolve the constructor name a driver raced for in a given season."""
+    if not driver_id:
+        return ""
+    standings_payload = _fetch_ergast_path(f"{int(season)}/driverStandings.json?limit=100")
+    standings_list = standings_payload.get("MRData", {}).get("StandingsTable", {}).get("StandingsLists", [])
+    if standings_list:
+        for row in standings_list[0].get("DriverStandings", []):
+            if row.get("Driver", {}).get("driverId") == driver_id:
+                constructors = row.get("Constructors", [])
+                if constructors:
+                    return str(constructors[-1].get("name", "")).strip()
+
+    res_payload = _fetch_ergast_path(f"{int(season)}/drivers/{driver_id}/results.json?limit=100")
+    races = res_payload.get("MRData", {}).get("RaceTable", {}).get("Races", [])
+    if races:
+        last_results = races[-1].get("Results", [])
+        if last_results:
+            return str(last_results[0].get("Constructor", {}).get("name", "")).strip()
+    return ""
+
+
 def get_driver_metadata(driver_id):
     if not driver_id:
         return {}
-
-    directory = get_driver_directory()
-    if not directory.empty:
-        matches = directory[directory["driverId"] == driver_id]
-        if not matches.empty:
-            row = matches.iloc[0]
-            return {
-                "driverId": driver_id,
-                "fullName": row.get("fullName", "Unknown Driver"),
-                "nationality": row.get("nationality", "Unknown"),
-            }
 
     payload = _fetch_ergast_path(f"drivers/{driver_id}.json")
     drivers = payload.get("MRData", {}).get("DriverTable", {}).get("Drivers", [])
@@ -1534,6 +1817,17 @@ def get_driver_metadata(driver_id):
             return {
                 "driverId": driver_id,
                 "fullName": full_name or "Unknown Driver",
+                "nationality": row.get("nationality", "Unknown"),
+            }
+
+    directory = get_driver_directory()
+    if not directory.empty:
+        matches = directory[directory["driverId"] == driver_id]
+        if not matches.empty:
+            row = matches.iloc[0]
+            return {
+                "driverId": driver_id,
+                "fullName": row.get("fullName", "Unknown Driver"),
                 "nationality": row.get("nationality", "Unknown"),
             }
 
@@ -1565,7 +1859,16 @@ def get_driver_profile(driver_id):
         }
 
     debut = history.iloc[0]
-    season_totals = get_driver_season_totals(driver_id)
+    season_totals = (
+        history.groupby("season", as_index=False)
+        .agg(
+            points=("points", "sum"),
+            races=("round", "count"),
+            wins=("positionText", lambda series: int((series == "1").sum())),
+        )
+        .sort_values("season")
+        .reset_index(drop=True)
+    )
     wins = int((history["positionText"] == "1").sum())
 
     most_points = "Unknown"
@@ -1577,8 +1880,13 @@ def get_driver_profile(driver_id):
         least_source = season_totals[season_totals["season"] != current_season]
         least_row = least_source.loc[least_source["points"].idxmin()] if not least_source.empty else None
 
-        most_pos = most_row.get("championship_position")
-        least_pos = least_row.get("championship_position") if least_row is not None else None
+        most_season = int(most_row["season"])
+        most_pos = get_season_driver_standings(most_season).get(driver_id)
+        least_pos = (
+            get_season_driver_standings(int(least_row["season"])).get(driver_id)
+            if least_row is not None
+            else None
+        )
 
         most_pos_text = f"P{int(most_pos)}" if pd.notna(most_pos) else "Position N/A"
         least_pos_text = f"P{int(least_pos)}" if pd.notna(least_pos) else "Position N/A"

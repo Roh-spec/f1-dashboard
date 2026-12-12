@@ -1,3 +1,5 @@
+from html import escape
+import pandas as pd
 import streamlit as st
 
 from ui import anime_loading_box, get_team_color
@@ -96,11 +98,15 @@ def render_fp_card(session_name, results, laps, year=None, race_name=None):
         return
 
     fastest = table.iloc[0]
-    driver_name = fastest.get("DRIVER", "-")
-    team_name = fastest.get("TEAM", "-")
-    lap_time = fastest.get("FASTEST LAP", "-")
-    lap_num = fastest.get("LAP", "-")
-    tyre_comp = fastest.get("TYRE", "-")
+    driver_name = str(fastest.get("DRIVER", "-"))
+    team_name = str(fastest.get("TEAM", "-"))
+    lap_time = str(fastest.get("FASTEST LAP", "-"))
+    raw_lap = fastest.get("LAP", "-")
+    try:
+        lap_num = str(int(float(raw_lap))) if pd.notna(raw_lap) and float(raw_lap).is_integer() else str(raw_lap)
+    except (TypeError, ValueError):
+        lap_num = str(raw_lap)
+    tyre_comp = str(fastest.get("TYRE", "-"))
 
     # Dynamic team color for the fastest driver
     team_col = get_team_color(team_name or driver_name)
@@ -109,20 +115,20 @@ def render_fp_card(session_name, results, laps, year=None, race_name=None):
         f"""
         <div class="practice-card" style="border-top: 3px solid {team_col}; box-shadow: 0 4px 18px rgba(0, 0, 0, 0.45);">
             <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px;">
-                <span class="practice-title">{label}</span>
-                <span style="font-family: 'JetBrains Mono', monospace; font-size: 0.70rem; font-weight: 700; color: {team_col}; background: rgba(255,255,255,0.04); border: 1px solid {team_col}; padding: 2px 7px; text-transform: uppercase;">{team_name}</span>
+                <span class="practice-title">{escape(str(label))}</span>
+                <span style="font-family: 'JetBrains Mono', monospace; font-size: 0.70rem; font-weight: 700; color: {team_col}; background: rgba(255,255,255,0.04); border: 1px solid {team_col}; padding: 2px 7px; text-transform: uppercase;">{escape(team_name)}</span>
             </div>
             <p class="practice-stat">
                 <span class="practice-label" style="color: {team_col}; font-weight: 700;">Fastest</span>
-                <strong style="color: #f0f3f6; font-size: 1.05rem;">{driver_name}</strong>
+                <strong style="color: #f0f3f6; font-size: 1.05rem;">{escape(driver_name)}</strong>
             </p>
             <p class="practice-stat">
                 <span class="practice-label" style="color: {team_col}; font-weight: 700;">Lap Time</span>
-                <span style="font-family: 'JetBrains Mono', monospace; color: {team_col}; font-weight: 700; font-size: 1.05rem;">{lap_time}</span>
+                <span style="font-family: 'JetBrains Mono', monospace; color: {team_col}; font-weight: 700; font-size: 1.05rem;">{escape(lap_time)}</span>
             </p>
             <p class="practice-stat">
                 <span class="practice-label" style="color: {team_col}; font-weight: 700;">Team / Lap / Tyre</span>
-                <span style="color: #c9d1d9;">{team_name} / Lap {lap_num} / {tyre_comp}</span>
+                <span style="color: #c9d1d9;">{escape(team_name)} / Lap {escape(lap_num)} / {escape(tyre_comp)}</span>
             </p>
         </div>
         """,

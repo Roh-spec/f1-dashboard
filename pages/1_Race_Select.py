@@ -136,13 +136,21 @@ def render_controls():
                 selected_year = st.selectbox("SELECT YEAR", list(range(current_year, 1999, -1)))
 
         schedule = get_schedule(selected_year)
-        races = schedule[schedule["EventFormat"] != "testing"]
+        races = schedule[schedule["EventFormat"] != "testing"] if schedule is not None and not schedule.empty else schedule
+
+        if races is None or races.empty:
+            st.warning(f"No Grand Prix schedule available for {selected_year}.")
+            return selected_year, None, None
 
         with col2:
             with st.container(key="cell_select_round"):
                 selected_race = st.selectbox("SELECT ROUND", races["EventName"].tolist())
 
-        event = schedule[schedule["EventName"] == selected_race].iloc[0]
+        matched = races[races["EventName"] == selected_race]
+        if matched.empty:
+            st.warning("Selected round could not be resolved.")
+            return selected_year, selected_race, None
+        event = matched.iloc[0]
 
         st.markdown("<div style='height: 18px;'></div>", unsafe_allow_html=True)
 

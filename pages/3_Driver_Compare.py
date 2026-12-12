@@ -3,6 +3,7 @@ import matplotlib.pyplot as plt
 from matplotlib.ticker import MaxNLocator, MultipleLocator
 import streamlit as st
 from datetime import date
+import unicodedata
 import sessions
 from ui import get_team_color
 
@@ -12,6 +13,7 @@ get_drivers_for_season = getattr(sessions, "get_drivers_for_season", None)
 get_driver_history_blurb = getattr(sessions, "get_driver_history_blurb", None)
 get_driver_profile = getattr(sessions, "get_driver_profile", None)
 get_driver_season_results = getattr(sessions, "get_driver_season_results", None)
+get_driver_season_team = getattr(sessions, "get_driver_season_team", None)
 get_season_race_calendar = getattr(sessions, "get_season_race_calendar", None)
 
 
@@ -65,6 +67,11 @@ def _build_comparison_series(driver_id: str, series_name: str, season: int) -> p
     return series
 
 
+def _norm_driver_name(name: str) -> str:
+    norm = unicodedata.normalize("NFKD", str(name or ""))
+    return "".join(ch for ch in norm if not unicodedata.combining(ch)).lower().strip()
+
+
 def render_page() -> None:
     if (
         get_driver_directory is None
@@ -86,7 +93,7 @@ def render_page() -> None:
         st.markdown("<p class='section-kicker'>Comparison Setup</p>", unsafe_allow_html=True)
         st.markdown("<h2>Select Drivers</h2>", unsafe_allow_html=True)
         current_year = date.today().year
-        season_options = list(range(current_year, 1999, -1))
+        season_options = list(range(current_year, 1949, -1))
         prefill_season = st.session_state.get("compare_season_prefill")
         season_idx = season_options.index(int(prefill_season)) if (prefill_season and int(prefill_season) in season_options) else 1
         selected_season = st.selectbox("SEASON", season_options, index=season_idx)
@@ -102,9 +109,11 @@ def render_page() -> None:
             return
 
         name_to_id = dict(zip(season_directory["fullName"], season_directory["driverId"]))
+        norm_to_name = {_norm_driver_name(n): n for n in driver_names}
 
         prefill_driver = st.session_state.get("compare_driver_prefill")
-        default_one = prefill_driver if (prefill_driver and prefill_driver in driver_names) else driver_names[0]
+        matched_prefill = norm_to_name.get(_norm_driver_name(prefill_driver)) if prefill_driver else None
+        default_one = matched_prefill if matched_prefill in driver_names else driver_names[0]
         default_one_idx = driver_names.index(default_one) if default_one in driver_names else 0
 
         alt_candidates = [n for n in driver_names if n != default_one]
@@ -187,8 +196,10 @@ def render_page() -> None:
             long_df.groupby("Driver")["ChampionshipPoints"].diff().fillna(long_df["ChampionshipPoints"])
         )
 
-        color_a = get_team_color(driver_one, default="#ff8000")
-        color_b = get_team_color(driver_two, default="#1e41ff")
+        team_a = get_driver_season_team(driver_one_id, int(selected_season)) if get_driver_season_team else ""
+        team_b = get_driver_season_team(driver_two_id, int(selected_season)) if get_driver_season_team else ""
+        color_a = get_team_color(team_a or driver_one, default="#ff8000")
+        color_b = get_team_color(team_b or driver_two, default="#1e41ff")
         if color_a.lower() == color_b.lower():
             color_b = "#f5a623" if color_a != "#f5a623" else "#ffffff"
 

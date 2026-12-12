@@ -11,7 +11,7 @@ from charts import (
 )
 from ui import anime_loading_box, render_top_podium_card
 from fps import build_fastest_lap_table
-from sessions import SESSION_LABELS, best_driver_name, format_columns, load_session_data
+from sessions import SESSION_LABELS, best_driver_name, extract_race_control_incidents, format_columns, load_session_data
 
 
 def build_race_table(results):
@@ -58,48 +58,49 @@ def render_race_incidents(session, results):
     blocks = []
 
     if results is not None and not results.empty and "Status" in results:
-        dnfs = results[~results["Status"].str.contains("Finished|Lap", case=False, na=False)]
+        status_series = results["Status"].fillna("").astype(str)
+        dnfs = results[(status_series != "") & (~status_series.str.contains("Finished|Lap", case=False, na=False))]
         if not dnfs.empty:
             dnf_text = "**Retirements:**\n"
             for _, row in dnfs.iterrows():
-                drv = row.get("Abbreviation", "")
+                drv = row.get("Abbreviation", "") or best_driver_name(row)
                 status = row.get("Status", "DNF")
                 laps = row.get("Laps", 0)
-                import pandas as pd
                 lap_str = f"Lap {int(laps) + 1}" if pd.notna(laps) else "Unknown Lap"
                 dnf_text += f"- **{drv}**: {status} ({lap_str})\n"
             blocks.append((st.error, "!", dnf_text))
 
-    try:
-        msgs = session.race_control_messages
-        if msgs is not None and not msgs.empty:
-            import pandas as pd
-            def get_lap_str(lap):
-                return f"Lap {int(lap)}" if pd.notna(lap) else "Unknown"
+    if session is not None:
+        try:
+            msgs = session.race_control_messages
+            if msgs is not None and not msgs.empty and "Message" in msgs:
+                msg_series = msgs["Message"].astype(str)
+                def get_lap_str(lap):
+                    return f"Lap {int(lap)}" if pd.notna(lap) else "Unknown"
 
-            reds = msgs[msgs['Message'].str.contains('RED FLAG', case=False, na=False)]
-            if not reds.empty:
-                red_text = "**Red Flags:**\n"
-                for _, row in reds.iterrows():
-                    red_text += f"- {row['Message']} ({get_lap_str(row['Lap'])})\n"
-                blocks.append((st.error, "!", red_text))
+                reds = msgs[msg_series.str.contains(r'\bRED\s+FLAG\b', case=False, na=False, regex=True)]
+                if not reds.empty:
+                    red_text = "**Red Flags:**\n"
+                    for _, row in reds.iterrows():
+                        red_text += f"- {row['Message']} ({get_lap_str(row.get('Lap'))})\n"
+                    blocks.append((st.error, "!", red_text))
 
-            pens = msgs[msgs['Message'].str.contains('PENALTY', case=False, na=False)]
-            if not pens.empty:
-                pen_text = "**Penalties:**\n"
-                for _, row in pens.iterrows():
-                    pen_text += f"- {row['Message']} ({get_lap_str(row['Lap'])})\n"
-                blocks.append((st.warning, "!", pen_text))
-                
-            invs = msgs[msgs['Message'].str.contains('INVESTIGATION', case=False, na=False)]
-            if not invs.empty:
-                inv_text = "**Investigations:**\n"
-                for _, row in invs.iterrows():
-                    inv_text += f"- {row['Message']} ({get_lap_str(row['Lap'])})\n"
-                blocks.append((st.info, "i", inv_text))
-                
-    except Exception:
-        pass
+                pens = msgs[msg_series.str.contains('PENALTY', case=False, na=False)]
+                if not pens.empty:
+                    pen_text = "**Penalties:**\n"
+                    for _, row in pens.iterrows():
+                        pen_text += f"- {row['Message']} ({get_lap_str(row.get('Lap'))})\n"
+                    blocks.append((st.warning, "!", pen_text))
+                    
+                invs = msgs[msg_series.str.contains('INVESTIGATION', case=False, na=False)]
+                if not invs.empty:
+                    inv_text = "**Investigations:**\n"
+                    for _, row in invs.iterrows():
+                        inv_text += f"- {row['Message']} ({get_lap_str(row.get('Lap'))})\n"
+                    blocks.append((st.info, "i", inv_text))
+                    
+        except Exception:
+            pass
 
     if blocks:
         has_intel = True
@@ -114,33 +115,14 @@ def render_race_incidents(session, results):
 
 def render_incident_timeline_box(session):
     incident_df = pd.DataFrame(columns=["Lap", "Category", "Message"])
-    try:
-        msgs = session.race_control_messages
-        if msgs is not None and not msgs.empty and "Message" in msgs:
-            msg_map = [
-                ("RED FLAG", "Red Flag"),
-                ("VIRTUAL SAFETY CAR", "VSC"),
-                ("SAFETY CAR", "Safety Car"),
-                ("PENALTY", "Penalty"),
-                ("INVESTIGATION", "Investigation"),
-            ]
-            frames = []
-            for keyword, label in msg_map:
-                subset = msgs[msgs["Message"].str.contains(keyword, case=False, na=False)].copy()
-                if subset.empty:
-                    continue
-                subset["Category"] = label
-                frames.append(subset)
+    if session is not None:
+        try:
+            incident_df = extract_race_control_incidents(session.race_control_messages)
+        except Exception:
+            incident_df = pd.DataFrame(columns=["Lap", "Category", "Message"])
 
-            if frames:
-                incident_df = pd.concat(frames, ignore_index=True)
-                if "Lap" not in incident_df:
-                    incident_df["Lap"] = pd.NA
-                incident_df = incident_df[["Lap", "Category", "Message"]].copy()
-    except Exception:
-        incident_df = pd.DataFrame(columns=["Lap", "Category", "Message"])
-
-    with st.container(border=True, key=f"race_incident_timeline_{str(session.name).lower().replace(' ', '_')}"):
+    s_clean = str(getattr(session, "name", "race") or "race").lower().replace(" ", "_")
+    with st.container(border=True, key=f"race_incident_timeline_{s_clean}"):
         st.markdown("<h3>Incident Timeline</h3>", unsafe_allow_html=True)
         if not incident_df.empty:
             st.dataframe(
@@ -198,22 +180,22 @@ def render_race_session(year, race_name, session_name):
             time_column="TIME/GAP",
         )
 
-        st.dataframe(table.set_index("POS"), use_container_width=True)
+        st.dataframe(table.set_index("POS") if "POS" in table else table, use_container_width=True)
         if "DRIVER" in table:
             st.success(f"Winner: {table.iloc[0]['DRIVER']}")
 
         st.markdown("<h3>Race Graphs</h3>", unsafe_allow_html=True)
         row_1_col_1, row_1_col_2 = st.columns(2)
         with row_1_col_1:
-            plot_lap_times(session, compact=True)
+            plot_lap_times(session, compact=True, laps_override=laps)
         with row_1_col_2:
-            plot_driver_positions(session, compact=True)
+            plot_driver_positions(session, compact=True, laps_override=laps)
 
         row_2_col_1, row_2_col_2 = st.columns(2)
         with row_2_col_1:
-            plot_tyre_strategy_timeline(session, compact=True)
+            plot_tyre_strategy_timeline(session, compact=True, laps_override=laps)
         with row_2_col_2:
-            plot_tyre_degradation_curves(session, compact=True)
+            plot_tyre_degradation_curves(session, compact=True, laps_override=laps)
 
         render_tyre_intelligence(session)
 

@@ -2,8 +2,10 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from html import escape
+import math
 import unicodedata
 
+import pandas as pd
 import streamlit as st
 
 
@@ -1604,11 +1606,30 @@ def render_topbar(current_index: int = 0, route_map: dict | None = None, **kwarg
             st.switch_page(target)
 
 
-def _pick_first_value(row, keys: list[str], default: str = "-") -> str:
+def _pick_first_value(row, keys: list[str], default: str = "-", ignore_values: set[str] | None = None) -> str:
+    ignored = {"", "nan", "none", "nat"}
+    if ignore_values:
+        ignored |= {v.lower() for v in ignore_values}
     for key in keys:
-        if key in row and str(row[key]).strip() and str(row[key]).lower() != "nan":
-            return str(row[key]).strip()
+        if key in row:
+            text = str(row[key]).strip()
+            if text.lower() not in ignored:
+                return text
     return default
+
+
+def _format_rank_str(rank_val) -> str:
+    """Formats numeric rank/position values without trailing '.0'."""
+    try:
+        rf = float(rank_val)
+        if rf.is_integer():
+            return str(int(rf))
+        return str(rank_val).strip()
+    except (ValueError, TypeError):
+        text = str(rank_val).strip()
+        if text.endswith(".0"):
+            return text[:-2]
+        return text
 
 
 def get_team_color(identifier: str | None, default: str = "#e10600") -> str:
@@ -1668,8 +1689,16 @@ def get_team_color(identifier: str | None, default: str = "#e10600") -> str:
         return "#64c4ff"
 
     # Racing Bulls / RB / AlphaTauri / Toro Rosso - Electric Blue
-    if any(k in text for k in ["racing bulls", "alphatauri", "toro rosso", "vcarb", "ricciardo", "tsunoda", "lawson", "hadjar", "rb f1"]) or text in ["rb", "vcarb", "ric", "tsu", "law", "had"] or text.startswith("rb ") or " rb" in text:
+    if any(k in text for k in ["racing bulls", "alphatauri", "toro rosso", "vcarb", "ricciardo", "tsunoda", "lawson", "hadjar", "lindblad", "rb f1"]) or text in ["rb", "vcarb", "ric", "tsu", "law", "had", "lin"] or text.startswith("rb ") or " rb" in text:
         return "#6692ff"
+
+    # Audi - Audi Red
+    if "audi" in text or text == "aud":
+        return "#e10600"
+
+    # Cadillac - Cadillac Gold/Amber
+    if "cadillac" in text or text == "cad":
+        return "#f5a623"
 
     # Sauber / Kick Sauber / Stake / Alfa Romeo - Neon Green
     if any(k in text for k in ["sauber", "kick sauber", "stake", "alfa romeo", "bottas", "zhou", "bortoleto"]) or text in ["sau", "bot", "zho", "bor"]:
@@ -1700,39 +1729,31 @@ def render_standings_bar_card(
 
     def _safe_float(value):
         try:
-            return float(value)
+            val = float(value)
+            return val if math.isfinite(val) else 0.0
         except (TypeError, ValueError):
             return 0.0
 
-    if max_points_override is not None and max_points_override > 0:
+    if max_points_override is not None and math.isfinite(max_points_override) and max_points_override > 0:
         max_points = max_points_override
     else:
         max_points = max((_safe_float(v) for v in data_slice.get(points_column, [])), default=0.0) or 1.0
 
     rows_html = []
     for _, row in data_slice.iterrows():
-        rank_val = _pick_first_value(row, ["POS", "position"], "-")
-        try:
-            rf = float(rank_val)
-            if rf.is_integer():
-                rank_str = str(int(rf))
-            else:
-                rank_str = str(rank_val)
-        except (ValueError, TypeError):
-            rank_str = str(rank_val).strip()
-            if rank_str.endswith(".0"):
-                rank_str = rank_str[:-2]
+        rank_str = _format_rank_str(_pick_first_value(row, ["POS", "position"], "-"))
 
         name = _pick_first_value(row, [name_column], "-")
         points = _safe_float(row.get(points_column, 0))
         width_pct = max(0.0, min(100.0, (points / max_points) * 100.0))
-        
+
         # Color driver or constructor bar in their exact team color
         team_name = _pick_first_value(row, ["TEAM", "constructorName", "TeamName"], "")
         if not team_name and "constructorNames" in row:
             val = row["constructorNames"]
-            if isinstance(val, list) and len(val) > 0:
-                team_name = val[0]
+            if isinstance(val, (list, tuple)):
+                if len(val) > 0:
+                    team_name = str(val[0]).strip()
             elif pd.notna(val) and str(val).strip():
                 team_name = str(val).strip()
 
@@ -1781,19 +1802,23 @@ def render_top_podium_card(
     p1_color = "#e10600"
 
     for _, row in top_three.iterrows():
-        position = _pick_first_value(row, ["POS", "position"], "-")
+        position = _format_rank_str(_pick_first_value(row, ["POS", "position"], "-"))
         driver = _pick_first_value(row, ["DRIVER", "BroadcastName", "FullName"], "-")
         team = _pick_first_value(row, ["TEAM", "TeamName"], "")
+        timing_keys = ["TIME/GAP", "Q3", "Q2", "Q1", "FASTEST LAP", "PTS"]
+        if time_column:
+            timing_keys = [time_column] + [k for k in timing_keys if k != time_column]
         timing = _pick_first_value(
             row,
-            [time_column] if time_column else ["TIME/GAP", "Q3", "Q2", "Q1", "PTS", "FASTEST LAP"],
+            timing_keys,
             "-",
+            ignore_values={"-"},
         )
         if time_column is None and timing == "-" and "PTS" in dataframe.columns:
             timing = f"{_pick_first_value(row, ['PTS'], '0')} pts"
 
         team_color = get_team_color(team or driver)
-        if str(position) in ["1", "1.0", "P1"]:
+        if position == "1" or str(position).upper() == "P1":
             p1_color = team_color
 
         cells.append(

@@ -1,6 +1,8 @@
 streamlit
 fastf1
 pandas
+numpy
+requests
 wikipedia
 matplotlib
 streamlit-option-menu
